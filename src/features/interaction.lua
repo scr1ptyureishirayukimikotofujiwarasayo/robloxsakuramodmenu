@@ -87,12 +87,11 @@ ModMenu.Features.Interaction.touchInterestLoop = function(enabled: boolean)
 				-- Never fire touch events on our own character.
 				if char and (part == char or part:IsDescendantOf(char)) then continue end
 				local toucher = if r and r.Parent then r else part
-				pcall(function()
-					-- Signature is (partBeingTouched, toucher, state). Passing the
-					-- root first fired Touched on ourselves, never on the target.
-					fire(part, toucher, 0) -- touch begin
-					fire(part, toucher, 1) -- touch end
-				end)
+				-- Signature is (partBeingTouched, toucher, state). Passing the
+				-- root first fired Touched on ourselves, never on the target.
+				-- Direct pcall(fire, ...) avoids a fresh closure per part.
+				pcall(fire, part, toucher, 0) -- touch begin
+				pcall(fire, part, toucher, 1) -- touch end
 				fired += 1
 			end
 		end

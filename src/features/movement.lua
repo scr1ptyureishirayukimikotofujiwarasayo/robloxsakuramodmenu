@@ -60,58 +60,109 @@ ModMenu.Features.Movement.setGravity = function(value: number)
 	Workspace.Gravity = value
 end
 
+-- ---------------------------------------------------------------------------
+-- Fly
+--
+-- Camera-relative WASD, Space/Shift for altitude. Prefers the modern
+-- LinearVelocity constraint (with an Attachment) and falls back to the
+-- classic BodyVelocity when the constraint is unavailable. The target
+-- velocity is exp-smoothed toward the input direction each frame, so
+-- starts/stops/direction changes glide instead of snapping, and stays
+-- framerate-independent. Both mover and attachment are destroyed on toggle
+-- off and recreated on a fresh character after respawn.
+-- ---------------------------------------------------------------------------
+
+local FLY_SMOOTHING = 9 -- per-second lerp rate; higher = snappier
+local FLY_MOVER_NAME = "ModMenuFlyVelocity"
+local FLY_ATTACH_NAME = "ModMenuFlyAttach"
+
+-- Destroy any mover/attachment left on a root part (idempotent).
+local function destroyFlyMover(r: BasePart?)
+	if not r then return end
+	local mover = r:FindFirstChild(FLY_MOVER_NAME)
+	if mover then mover:Destroy() end
+	local att = r:FindFirstChild(FLY_ATTACH_NAME)
+	if att then att:Destroy() end
+end
+
+local function makeFlyMover(r: BasePart): (any, Attachment?)
+	local ok, mover, attachment = pcall(function(): (LinearVelocity, Attachment)
+		local att = Instance.new("Attachment")
+		att.Name = FLY_ATTACH_NAME
+		att.Parent = r
+		local lv = Instance.new("LinearVelocity")
+		lv.Name = FLY_MOVER_NAME
+		lv.Attachment0 = att
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.ForceLimitsEnabled = true
+		lv.MaxForce = 1e6
+		lv.VectorVelocity = Vector3.zero
+		lv.Parent = r
+		return lv, att
+	end)
+	if ok and mover and attachment then
+		return mover, attachment
+	end
+	-- Fallback: classic BodyVelocity mover.
+	local bv = Instance.new("BodyVelocity")
+	bv.Name = FLY_MOVER_NAME
+	bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	bv.Velocity = Vector3.zero
+	bv.Parent = r
+	return bv, nil
+end
+
 ModMenu.Features.Movement.fly = function(enabled: boolean)
 	local id = "movement.fly"
 	ModMenu.State.clearConnections(id)
 	if not enabled then
+		destroyFlyMover(root())
 		local h = hum()
 		if h then
 			h:ChangeState(Enum.HumanoidStateType.GettingUp)
 		end
-		local r = root()
-		local bv = r and r:FindFirstChild("ModMenuFlyVelocity")
-		if bv then bv:Destroy() end
 		return
 	end
-	local function makeFlyMover(r: BasePart): BodyVelocity
-		local bv = Instance.new("BodyVelocity")
-		bv.Name = "ModMenuFlyVelocity"
-		bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
-		bv.Velocity = Vector3.zero
-		bv.Parent = r
-		return bv
-	end
 
-	local bodyVelocity: BodyVelocity? = nil
+	local mover: any = nil
+	local attachment: Attachment? = nil
 	local r0 = root()
-	if r0 then bodyVelocity = makeFlyMover(r0) end
+	if r0 then
+		mover, attachment = makeFlyMover(r0)
+	end
+	local current = Vector3.zero
 
-	local conn = RunService.RenderStepped:Connect(function()
+	local conn = RunService.RenderStepped:Connect(function(dt: number)
 		local r2 = root()
 		local h2 = hum()
 		if not r2 or not h2 then return end
-		-- The old character (with its BodyVelocity) is destroyed on respawn, so
-		-- recreate the mover on the new root. Re-parenting a destroyed instance
-		-- errors every frame and leaves Fly dead until it is toggled off/on.
-		if not bodyVelocity or not bodyVelocity.Parent then
-			bodyVelocity = makeFlyMover(r2)
-		elseif bodyVelocity.Parent ~= r2 then
-			bodyVelocity.Parent = r2
+		-- The old character (with its mover + attachment) is destroyed on
+		-- respawn, so recreate them on the new root. Re-parenting a destroyed
+		-- instance errors every frame and kills Fly until it is toggled off/on.
+		if not mover or mover.Parent == nil then
+			destroyFlyMover(r2)
+			mover, attachment = makeFlyMover(r2)
+		elseif mover.Parent ~= r2 then
+			mover.Parent = r2
 		end
 		local cam = S.Workspace.CurrentCamera
-		if not cam then return end
+		if not cam or not mover then return end
 		local direction = Vector3.zero
 		if UserInputService:IsKeyDown(Enum.KeyCode.W) then direction += cam.CFrame.LookVector end
 		if UserInputService:IsKeyDown(Enum.KeyCode.S) then direction -= cam.CFrame.LookVector end
 		if UserInputService:IsKeyDown(Enum.KeyCode.A) then direction -= cam.CFrame.RightVector end
 		if UserInputService:IsKeyDown(Enum.KeyCode.D) then direction += cam.CFrame.RightVector end
-		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.new(0, 1, 0) end
-		if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then direction -= Vector3.new(0, 1, 0) end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.yAxis end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then direction -= Vector3.yAxis end
 		local speed = ModMenu.State.numbers["movement.flySpeed"] or 60
-		if direction.Magnitude > 0 then
-			bodyVelocity.Velocity = direction.Unit * speed
+		local target = if direction.Magnitude > 0 then direction.Unit * speed else Vector3.zero
+		-- Exp-decay lerp: framerate independent smoothing.
+		local alpha = 1 - math.exp(-FLY_SMOOTHING * dt)
+		current = current:Lerp(target, alpha)
+		if mover:IsA("LinearVelocity") then
+			mover.VectorVelocity = current
 		else
-			bodyVelocity.Velocity = Vector3.zero
+			mover.Velocity = current
 		end
 		h2:ChangeState(Enum.HumanoidStateType.Physics)
 	end)
@@ -157,6 +208,10 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 		local r = root()
 		local bp = r and r:FindFirstChild("ModMenuFloat")
 		if bp then bp:Destroy() end
+		local h = hum()
+		if h then
+			h:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
 		return
 	end
 	local function makeFloatMover(r: BasePart): BodyPosition
@@ -223,7 +278,9 @@ ModMenu.Features.Movement.clickTeleport = function(enabled: boolean)
 	local id = "utility.clickTP" -- match the UI toggle id in init.luau
 	ModMenu.State.clearConnections(id)
 	if not enabled then return end
-	local mouse = S.Players.LocalPlayer:GetMouse()
+	local lp = S.Players.LocalPlayer
+	if not lp then return end
+	local mouse = lp:GetMouse()
 	-- Use UserInputService (not mouse.Button1Down) so a click already consumed by
 	-- the menu/GUI reports gameProcessed and is ignored. Otherwise clicking any
 	-- menu button teleported you to the world behind the window.
@@ -301,13 +358,13 @@ table.insert(ModMenu.State.getConnections("movement.respawn"), S.Players.LocalPl
 	local h = character:WaitForChild("Humanoid", 5)
 	if not h or not h:IsA("Humanoid") then return end
 	if ModMenu.State.touched["player.walkspeed"] then
-		h.WalkSpeed = ModMenu.State.numbers["player.walkspeed"]
+		h.WalkSpeed = ModMenu.State.numbers["player.walkspeed"] or 16
 	end
 	if ModMenu.State.touched["player.jumppower"] then
 		h.UseJumpPower = true
-		h.JumpPower = ModMenu.State.numbers["player.jumppower"]
+		h.JumpPower = ModMenu.State.numbers["player.jumppower"] or 50
 	end
 	if ModMenu.State.touched["character.hipHeight"] then
-		h.HipHeight = ModMenu.State.numbers["character.hipHeight"]
+		h.HipHeight = ModMenu.State.numbers["character.hipHeight"] or 2
 	end
 end))

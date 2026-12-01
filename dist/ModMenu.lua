@@ -1,6 +1,6 @@
 --!strict
 -- Mod Menu (client) - generated from local sources
--- Version: 0.4.6
+-- Version: 0.5.0
 
 -- ===== src\core\compat.lua =====
 --!strict
@@ -190,30 +190,36 @@ ModMenu.Compat = {
 -- ===== src\core\services.lua =====
 --!strict
 -- core/services.luau
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
-local StarterGui = game:GetService("StarterGui")
-local Lighting = game:GetService("Lighting")
-local TeleportService = game:GetService("TeleportService")
-local HttpService = game:GetService("HttpService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Workspace = game:GetService("Workspace")
-local SoundService = game:GetService("SoundService")
+-- Resolve each service through cloneref when the executor provides it (defuses
+-- sandbox-tampering detection on game services), wrapped in pcall so a broken
+-- cloneref implementation can never take the whole menu down at load.
+local function resolveService(name: string): Instance
+	local raw = game:GetService(name)
+	local ok, cloned = pcall(function()
+		if type(cloneref) == "function" then
+			return cloneref(raw)
+		end
+		return raw
+	end)
+	if ok and cloned then
+		return cloned
+	end
+	return raw
+end
 
 local cachedServices = {
-	Players = cloneref and cloneref(game:GetService("Players")) or game:GetService("Players"),
-	RunService = cloneref and cloneref(game:GetService("RunService")) or game:GetService("RunService"),
-	UserInputService = cloneref and cloneref(game:GetService("UserInputService")) or game:GetService("UserInputService"),
-	TweenService = cloneref and cloneref(game:GetService("TweenService")) or game:GetService("TweenService"),
-	StarterGui = cloneref and cloneref(game:GetService("StarterGui")) or game:GetService("StarterGui"),
-	Lighting = cloneref and cloneref(game:GetService("Lighting")) or game:GetService("Lighting"),
-	TeleportService = cloneref and cloneref(game:GetService("TeleportService")) or game:GetService("TeleportService"),
-	HttpService = cloneref and cloneref(game:GetService("HttpService")) or game:GetService("HttpService"),
-	ReplicatedStorage = cloneref and cloneref(game:GetService("ReplicatedStorage")) or game:GetService("ReplicatedStorage"),
-	Workspace = cloneref and cloneref(game:GetService("Workspace")) or game:GetService("Workspace"),
-	SoundService = cloneref and cloneref(game:GetService("SoundService")) or game:GetService("SoundService"),
+	Players = resolveService("Players"),
+	RunService = resolveService("RunService"),
+	UserInputService = resolveService("UserInputService"),
+	TweenService = resolveService("TweenService"),
+	StarterGui = resolveService("StarterGui"),
+	Lighting = resolveService("Lighting"),
+	TeleportService = resolveService("TeleportService"),
+	HttpService = resolveService("HttpService"),
+	ReplicatedStorage = resolveService("ReplicatedStorage"),
+	Workspace = resolveService("Workspace"),
+	SoundService = resolveService("SoundService"),
+	TextService = resolveService("TextService"),
 }
 
 ModMenu = ModMenu or {}
@@ -224,11 +230,26 @@ ModMenu.Camera = cachedServices.Workspace.CurrentCamera
 -- ===== src\core\notify.lua =====
 --!strict
 -- core/notify.luau
+-- In-game toasts: slide in from the top-right, stack newest-on-top,
+-- auto-dismiss with a fade. Falls back to the engine notification core when
+-- the toast UI cannot be created (e.g. before the menu module has run).
 local S = ModMenu.Services
 local StarterGui = S.StarterGui
 
-ModMenu.Notify = function(title: string, text: string, duration: number?)
-	duration = duration or 4
+local MAX_TOASTS = 6
+local WIDTH = 280
+local GAP = 6
+local EDGE = 12
+
+local active: { Frame } = {}
+local heights: { [Frame]: number } = {}
+local holder: Frame? = nil
+
+local function lighten(color: Color3, amount: number): Color3
+	return color:Lerp(Color3.new(1, 1, 1), amount)
+end
+
+local function fallback(title: string, text: string, duration: number)
 	pcall(function()
 		StarterGui:SetCore("SendNotification", {
 			Title = title,
@@ -238,14 +259,205 @@ ModMenu.Notify = function(title: string, text: string, duration: number?)
 	end)
 end
 
+local function getHolder(): Frame?
+	if holder and holder.Parent then
+		return holder
+	end
+	holder = nil
+	local ok, result = pcall(function(): Frame?
+		local menu = ModMenu.Menu
+		local gui = if typeof(menu) == "table" then menu.ScreenGui else nil
+		if gui == nil or gui.Parent == nil then
+			return nil :: Frame?
+		end
+		local existing = gui:FindFirstChild("Toasts")
+		if existing and existing:IsA("Frame") then
+			return existing :: Frame
+		end
+		local f = Instance.new("Frame")
+		f.Name = "Toasts"
+		f.BackgroundTransparency = 1
+		f.AnchorPoint = Vector2.new(1, 0)
+		f.Position = UDim2.new(1, -EDGE, 0, EDGE)
+		f.Size = UDim2.new(0, WIDTH, 1, -EDGE * 2)
+		f.ZIndex = 5000 -- stays above the menu's depth-sorted widgets
+		f.Parent = gui
+		return f
+	end)
+	if ok and typeof(result) == "Instance" then
+		holder = result :: Frame
+	end
+	return holder
+end
+
+-- Approximate wrapped-text height: measure the single-line width, then scale
+-- by the number of lines the wrap needs. One TextService call per toast.
+local function wrappedHeight(text: string, size: number, font: Enum.Font, maxWidth: number): number
+	local ok, result = pcall(function()
+		return game:GetService("TextService"):GetTextSize(text, size, font, Vector2.new(10000, 10000))
+	end)
+	local w: number
+	if ok and typeof(result) == "Vector2" then
+		w = result.X
+	else
+		w = #text * size * 0.55
+	end
+	local lines = math.max(1, math.ceil(w / math.max(maxWidth, 1)))
+	return lines * math.ceil(size * 1.35)
+end
+
+-- Re-stack every toast; the newest (index 1) sits at the top. Returns the Y
+-- the skipped toast was placed at so its slide-in can tween X independently.
+local function relayout(skip: Frame?): number
+	local y = 0
+	local skipY: number? = nil
+	for _, toast in active do
+		local h = heights[toast] or 46
+		if toast == skip then
+			skipY = y
+			toast.Position = UDim2.new(0, WIDTH + 60, 0, y)
+		elseif toast.Parent then
+			ModMenu.Theme.tween(toast, ModMenu.Theme.tweenMed, { Position = UDim2.new(0, 0, 0, y) })
+		end
+		y += h + GAP
+	end
+	return if skipY ~= nil then skipY else y
+end
+
+local function fadeOut(toast: Frame)
+	local fade = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+	ModMenu.Theme.tween(toast, fade, { BackgroundTransparency = 1 })
+	for _, child in toast:GetDescendants() do
+		if child:IsA("TextLabel") then
+			ModMenu.Theme.tween(child, fade, { TextTransparency = 1, BackgroundTransparency = 1 })
+		elseif child:IsA("Frame") then
+			ModMenu.Theme.tween(child, fade, { BackgroundTransparency = 1 })
+		elseif child:IsA("UIStroke") then
+			ModMenu.Theme.tween(child, fade, { Transparency = 1 })
+		end
+	end
+end
+
+local function dismiss(toast: Frame)
+	for i, t in active do
+		if t == toast then
+			table.remove(active, i)
+			break
+		end
+	end
+	heights[toast] = nil
+	if toast.Parent then
+		fadeOut(toast)
+		task.delay(0.2, function()
+			pcall(function() toast:Destroy() end)
+		end)
+	end
+	relayout(nil)
+end
+
+local function showToast(title: string, text: string, duration: number)
+	local Theme = ModMenu.Theme
+	if typeof(Theme) ~= "table" or typeof(Theme.corner) ~= "function" then
+		error("theme not ready")
+	end
+	local host = getHolder()
+	if not host then
+		error("no gui host available")
+	end
+
+	-- Drop toasts whose host was destroyed (menu re-execution) and cap the stack.
+	for i = #active, 1, -1 do
+		if active[i].Parent == nil then
+			heights[active[i]] = nil
+			table.remove(active, i)
+		end
+	end
+	while #active >= MAX_TOASTS do
+		dismiss(active[#active])
+	end
+
+	local accent = ModMenu.Theme.accent()
+	local bodyWidth = WIDTH - 30
+	local bodyH = wrappedHeight(text, 13, Theme.font, bodyWidth)
+	local height = math.max(46, 28 + bodyH + 10)
+
+	local toast = Instance.new("Frame")
+	toast.Name = "Toast"
+	toast.Size = UDim2.new(1, 0, 0, height)
+	toast.Position = UDim2.new(0, WIDTH + 60, 0, 0)
+	toast.BackgroundColor3 = Theme.panel
+	toast.BackgroundTransparency = 0.05
+	toast.BorderSizePixel = 0
+	Theme.corner(toast, 10)
+	Theme.gradient(toast)
+	Theme.stroke(toast, nil, 1)
+	toast.Parent = host
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 3, 1, -16)
+	bar.Position = UDim2.new(0, 8, 0.5, 0)
+	bar.AnchorPoint = Vector2.new(0, 0.5)
+	bar.BackgroundColor3 = accent
+	bar.BorderSizePixel = 0
+	Theme.corner(bar, 2)
+	bar.Parent = toast
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Size = UDim2.new(1, -34, 0, 16)
+	titleLabel.Position = UDim2.new(0, 18, 0, 8)
+	titleLabel.Font = Theme.font
+	titleLabel.TextSize = 14
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	titleLabel.TextColor3 = lighten(accent, 0.35)
+	titleLabel.Text = title
+	titleLabel.Parent = toast
+
+	local bodyLabel = Instance.new("TextLabel")
+	bodyLabel.BackgroundTransparency = 1
+	bodyLabel.Size = UDim2.new(1, -34, 0, bodyH)
+	bodyLabel.Position = UDim2.new(0, 18, 0, 26)
+	bodyLabel.Font = Theme.font
+	bodyLabel.TextSize = 13
+	bodyLabel.TextWrapped = true
+	bodyLabel.TextXAlignment = Enum.TextXAlignment.Left
+	bodyLabel.TextYAlignment = Enum.TextYAlignment.Top
+	bodyLabel.TextColor3 = Theme.textSecondary
+	bodyLabel.Text = text
+	bodyLabel.Parent = toast
+
+	heights[toast] = height
+	table.insert(active, 1, toast)
+	local y = relayout(toast)
+	ModMenu.Theme.tween(toast, Theme.tweenPop, { Position = UDim2.new(0, 0, 0, y) })
+
+	task.delay(duration, function()
+		for _, t in active do
+			if t == toast then
+				dismiss(toast)
+				break
+			end
+		end
+	end)
+end
+
+ModMenu.Notify = function(title: string, text: string, duration: number?)
+	local d = if duration ~= nil then duration else 4
+	local ok = pcall(showToast, title, text, d)
+	if not ok then
+		fallback(title, text, d)
+	end
+end
+
 -- ===== src\core\state.lua =====
 --!strict
 -- core/state.luau
 ModMenu.State = {
 	settings = {
 		openKey = Enum.KeyCode.RightShift,
-		accent = Color3.fromRGB(210, 50, 75),
-		menuSize = UDim2.fromOffset(460, 340),
+		accent = Color3.fromRGB(255, 143, 180),
+		menuSize = UDim2.fromOffset(500, 360),
 		-- Persistence policy:
 		--   autoSave        - write ModMenuConfig.json on every change (Save Now forces it regardless)
 		--   rememberToggles - restore saved feature toggles on load. OFF by default so a
@@ -443,7 +655,7 @@ ModMenu.Config = {
 	reset = function()
 		-- Back to first-run defaults in memory. Does not touch the file.
 		ModMenu.State.settings.openKey = Enum.KeyCode.RightShift
-		ModMenu.State.settings.accent = Color3.fromRGB(210, 50, 75)
+		ModMenu.State.settings.accent = Color3.fromRGB(255, 143, 180)
 		ModMenu.State.settings.autoSave = true
 		ModMenu.State.settings.rememberToggles = false
 		table.clear(ModMenu.State.toggles)
@@ -480,27 +692,39 @@ pcall(ModMenu.Config.load)
 -- ===== src\ui\theme.lua =====
 --!strict
 -- ui/theme.luau
+-- Sakura palette: deep plum-charcoal surfaces under cherry-blossom pink.
 ModMenu.Theme = {
 	font = Enum.Font.Gotham,
 	smallFont = Enum.Font.Gotham,
 	normalText = 14,
 	titleText = 16,
 	padding = 6,
-	radius = 8,
-	background = Color3.fromRGB(18, 18, 22),
-	panel = Color3.fromRGB(30, 30, 38),
-	surface = Color3.fromRGB(42, 42, 54),
-	text = Color3.fromRGB(250, 250, 255),
-	textPrimary = Color3.fromRGB(250, 250, 255),
-	textSecondary = Color3.fromRGB(205, 205, 220),
-	textDisabled = Color3.fromRGB(140, 140, 155),
+	radius = 10,
+	background = Color3.fromRGB(26, 21, 31),
+	panel = Color3.fromRGB(38, 31, 45),
+	surface = Color3.fromRGB(53, 44, 62),
+	surfaceHover = Color3.fromRGB(68, 56, 80),
+	surfaceDown = Color3.fromRGB(45, 37, 53),
+	stroke = Color3.fromRGB(255, 150, 190),
+	text = Color3.fromRGB(255, 248, 251),
+	textPrimary = Color3.fromRGB(255, 248, 251),
+	textSecondary = Color3.fromRGB(216, 200, 222),
+	textDisabled = Color3.fromRGB(146, 132, 156),
 	accentText = Color3.fromRGB(255, 255, 255),
-	successText = Color3.fromRGB(120, 235, 165),
-	dangerText = Color3.fromRGB(255, 150, 160),
-	muted = Color3.fromRGB(190, 190, 205),
-	success = Color3.fromRGB(80, 200, 120),
-	danger = Color3.fromRGB(220, 70, 80),
+	successText = Color3.fromRGB(160, 240, 190),
+	dangerText = Color3.fromRGB(255, 170, 185),
+	muted = Color3.fromRGB(186, 168, 198),
+	success = Color3.fromRGB(104, 214, 148),
+	danger = Color3.fromRGB(236, 96, 124),
+	-- Switch/slider knob and toast accent colours.
+	knob = Color3.fromRGB(255, 244, 249),
+	-- Shared tween presets so hover/press/open/close animations feel consistent.
+	tweenFast = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+	tweenMed = TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+	tweenPop = TweenInfo.new(0.26, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
 }
+
+local TweenService = game:GetService("TweenService")
 
 local function corner(instance: Instance, radius: number?)
 	local c = Instance.new("UICorner")
@@ -513,13 +737,57 @@ local function stroke(instance: Instance, color: Color3?, thickness: number?)
 	local s = Instance.new("UIStroke")
 	s.Color = color or Color3.fromRGB(0, 0, 0)
 	s.Thickness = thickness or 1
-	s.Transparency = 0.65
+	s.Transparency = 0.6
 	s.Parent = instance
 	return s
 end
 
+-- Subtle vertical white -> grey gradient: flat fills gain depth without a
+-- second paint (UIGradient multiplies the element's own BackgroundColor3).
+local function gradient(instance: Instance, rotation: number?): UIGradient
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(206, 200, 214))
+	g.Rotation = if rotation ~= nil then rotation else 90
+	g.Parent = instance
+	return g
+end
+
+-- Play a property tween; failures (destroyed instance mid-tween) are ignored.
+local function tween(instance: Instance, info: TweenInfo?, props: { [string]: any }): Tween?
+	local ok, result = pcall(function()
+		local t = TweenService:Create(instance, info or ModMenu.Theme.tweenFast, props)
+		t:Play()
+		return t
+	end)
+	return if ok then result else nil
+end
+
+-- Consistent hover/press feedback for a button whose resting colour never
+-- changes. Elements that animate their own colour (toggles, tab buttons)
+-- wire their own handlers instead.
+local function hover(button: GuiButton, baseColor: Color3?, hoverColor: Color3?, downColor: Color3?)
+	local base = baseColor or button.BackgroundColor3
+	local hv = hoverColor or ModMenu.Theme.surfaceHover
+	local dn = downColor or ModMenu.Theme.surfaceDown
+	button.MouseEnter:Connect(function()
+		ModMenu.Theme.tween(button, nil, { BackgroundColor3 = hv })
+	end)
+	button.MouseLeave:Connect(function()
+		ModMenu.Theme.tween(button, nil, { BackgroundColor3 = base })
+	end)
+	button.MouseButton1Down:Connect(function()
+		ModMenu.Theme.tween(button, nil, { BackgroundColor3 = dn })
+	end)
+	button.MouseButton1Up:Connect(function()
+		ModMenu.Theme.tween(button, nil, { BackgroundColor3 = hv })
+	end)
+end
+
 ModMenu.Theme.corner = corner
 ModMenu.Theme.stroke = stroke
+ModMenu.Theme.gradient = gradient
+ModMenu.Theme.tween = tween
+ModMenu.Theme.hover = hover
 ModMenu.Theme.textStroke = function(instance: Instance, transparency: number?)
 	local s = Instance.new("UIStroke")
 	s.Color = Color3.new(0, 0, 0)
@@ -540,33 +808,39 @@ local Theme = ModMenu.Theme
 
 local function button(parent: Instance, text: string, callback: (() -> ())?): TextButton
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, -8, 0, 28)
+	btn.Size = UDim2.new(1, -8, 0, 30)
 	btn.BackgroundColor3 = Theme.surface
 	btn.TextColor3 = Theme.text
 	btn.Font = Theme.font
 	btn.TextSize = Theme.normalText
 	btn.Text = text
-	btn.AutoButtonColor = true
+	btn.AutoButtonColor = false
 	btn.BorderSizePixel = 0
-	Theme.corner(btn, 6)
+	Theme.corner(btn, 8)
+	Theme.gradient(btn)
+	Theme.stroke(btn, nil, 1)
 	Theme.textStroke(btn, 0.6)
+	Theme.hover(btn)
 	btn.Parent = parent
 	if callback then
-		btn.MouseButton1Click:Connect(function()
+		btn.Activated:Connect(function()
 			pcall(callback)
 		end)
 	end
 	return btn
 end
 
+-- Switch-style toggle: rounded track + animated knob that slides and tints
+-- the track to the accent colour when on. All state changes funnel through
+-- refresh() so the saved-config syncers stay visually in sync.
 local function toggle(parent: Instance, id: string, label: string, initial: boolean?, apply: ((boolean) -> ())?): Frame
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, -8, 0, 28)
+	row.Size = UDim2.new(1, -8, 0, 30)
 	row.BackgroundTransparency = 1
 	row.Parent = parent
 
 	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -60, 1, 0)
+	lbl.Size = UDim2.new(1, -62, 1, 0)
 	lbl.BackgroundTransparency = 1
 	lbl.TextColor3 = Theme.text
 	lbl.Font = Theme.font
@@ -575,23 +849,43 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	lbl.Text = label
 	lbl.Parent = row
 	Theme.textStroke(lbl, 0.65)
+
 	local savedToggle = ModMenu.State.toggles[id]
 	local state = if savedToggle ~= nil then savedToggle else (initial or false)
+
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(0, 52, 0, 22)
-	btn.Position = UDim2.new(1, -52, 0.5, -11)
+	btn.Size = UDim2.new(0, 44, 0, 24)
+	btn.Position = UDim2.new(1, -48, 0.5, -12)
+	btn.BackgroundColor3 = Theme.surfaceDown
 	btn.BorderSizePixel = 0
-	btn.Font = Theme.font
-	btn.TextSize = 12
-	btn.AutoButtonColor = true
-	Theme.corner(btn, 11)
-	Theme.textStroke(btn, 0.6)
+	btn.Text = ""
+	btn.AutoButtonColor = false
+	Theme.corner(btn, 12)
 	btn.Parent = row
 
-	local function refresh()
-		btn.Text = state and "ON" or "OFF"
-		btn.BackgroundColor3 = state and Theme.success or Theme.surface
-		btn.TextColor3 = Theme.text
+	local trackStroke = Theme.stroke(btn, nil, 1)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 18, 0, 18)
+	knob.Position = UDim2.new(0, 3, 0.5, 0)
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.BackgroundColor3 = Theme.knob
+	knob.BorderSizePixel = 0
+	Theme.corner(knob, 9)
+	Theme.gradient(knob)
+	Theme.stroke(knob, nil, 1)
+	knob.Parent = btn
+
+	local function refresh(): ()
+		if state then
+			Theme.tween(btn, Theme.tweenMed, { BackgroundColor3 = ModMenu.Theme.accent() })
+			Theme.tween(trackStroke, Theme.tweenMed, { Color = ModMenu.Theme.accent() })
+			Theme.tween(knob, Theme.tweenPop, { Position = UDim2.new(1, -21, 0.5, 0) })
+		else
+			Theme.tween(btn, Theme.tweenFast, { BackgroundColor3 = Theme.surfaceDown })
+			Theme.tween(trackStroke, Theme.tweenFast, { Color = Color3.fromRGB(0, 0, 0) })
+			Theme.tween(knob, Theme.tweenFast, { Position = UDim2.new(0, 3, 0.5, 0) })
+		end
 	end
 	refresh()
 
@@ -607,7 +901,19 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	end
 	table.insert(syncers, selfSyncer)
 
-	btn.MouseButton1Click:Connect(function()
+	-- Hover tint only while off; refresh() owns the colour when on.
+	btn.MouseEnter:Connect(function()
+		if not state then
+			Theme.tween(btn, nil, { BackgroundColor3 = Theme.surfaceHover })
+		end
+	end)
+	btn.MouseLeave:Connect(function()
+		if not state then
+			Theme.tween(btn, nil, { BackgroundColor3 = Theme.surfaceDown })
+		end
+	end)
+
+	btn.Activated:Connect(function()
 		state = not state
 		ModMenu.State.toggles[id] = state
 		refresh()
@@ -652,45 +958,86 @@ end
 
 local function slider(parent: Instance, id: string, label: string, min: number, max: number, initial: number?, apply: ((number) -> ())?): Frame
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, -8, 0, 38)
+	row.Size = UDim2.new(1, -8, 0, 42)
 	row.BackgroundTransparency = 1
 	row.Parent = parent
 
 	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, 0, 0, 16)
+	lbl.Size = UDim2.new(0.55, 0, 0, 16)
 	lbl.BackgroundTransparency = 1
 	lbl.TextColor3 = Theme.text
 	lbl.Font = Theme.font
 	lbl.TextSize = 13
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.Text = label .. ": " .. tostring(initial or min)
+	lbl.Text = label
 	lbl.Parent = row
 	Theme.textStroke(lbl, 0.65)
 
+	local val = Instance.new("TextLabel")
+	val.Size = UDim2.new(0.45, 0, 0, 16)
+	val.Position = UDim2.new(0.55, 0, 0, 0)
+	val.BackgroundTransparency = 1
+	val.TextColor3 = Theme.textSecondary
+	val.Font = Theme.font
+	val.TextSize = 13
+	val.TextXAlignment = Enum.TextXAlignment.Right
+	val.Text = ""
+	val.Parent = row
+
+	-- Taller invisible container so touch drags have a usable hit area; the
+	-- visible 6px track, the fill and the thumb all live inside it.
 	local bar = Instance.new("Frame")
-	bar.Size = UDim2.new(1, 0, 0, 8)
-	bar.Position = UDim2.new(0, 0, 0, 20)
-	bar.BackgroundColor3 = Theme.surface
-	bar.BorderSizePixel = 0
-	Theme.corner(bar, 4)
+	bar.Size = UDim2.new(1, 0, 0, 18)
+	bar.Position = UDim2.new(0, 0, 0, 22)
+	bar.BackgroundTransparency = 1
 	bar.Parent = row
 
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, 0, 0, 6)
+	track.Position = UDim2.new(0, 0, 0.5, -3)
+	track.BackgroundColor3 = Theme.surfaceDown
+	track.BorderSizePixel = 0
+	Theme.corner(track, 3)
+	Theme.stroke(track, nil, 1)
+	track.Parent = bar
+
 	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0, 0, 1, 0)
 	fill.BorderSizePixel = 0
-	Theme.corner(fill, 4)
-	fill.Parent = bar
+	Theme.corner(fill, 3)
+	Theme.gradient(fill)
+	fill.Parent = track
+
+	local thumb = Instance.new("Frame")
+	thumb.Size = UDim2.new(0, 12, 0, 12)
+	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+	thumb.Position = UDim2.new(0, 0, 0.5, 0)
+	thumb.BackgroundColor3 = Theme.knob
+	thumb.BorderSizePixel = 0
+	Theme.corner(thumb, 6)
+	Theme.stroke(thumb, ModMenu.Theme.accent(), 1.5)
+	thumb.Parent = bar
 
 	local savedNumber = ModMenu.State.numbers[id]
 	local value = if savedNumber ~= nil then savedNumber else (initial or min)
+	local dragInput: InputObject? = nil
 	local dragging = false
+	local range = max - min
+
+	local function format(v: number): string
+		-- %g keeps integers clean ("400"), decimals compact ("196.2", "0.05").
+		return string.format("%g", v)
+	end
 
 	local function render(v: number)
 		value = math.clamp(v, min, max)
 		ModMenu.State.numbers[id] = value
-		local pct = (value - min) / (max - min)
+		local pct = if range > 0 then (value - min) / range else 0
 		fill.Size = UDim2.new(pct, 0, 1, 0)
 		fill.BackgroundColor3 = ModMenu.Theme.accent()
-		lbl.Text = label .. ": " .. string.format("%.1f", value)
+		thumb.Position = UDim2.new(pct, 0, 0.5, 0)
+		thumb.BackgroundColor3 = Theme.knob
+		val.Text = format(value)
 	end
 
 	local function setValue(v: number)
@@ -699,24 +1046,46 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 		if apply then pcall(apply, value) end
 	end
 
+	local function updateFromPointer(x: number)
+		local width = track.AbsoluteSize.X
+		if width <= 0 then return end
+		local pct = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
+		setValue(min + range * pct)
+	end
+
+	-- Thumb grows slightly while hovered / held for a tactile feel.
+	thumb.MouseEnter:Connect(function()
+		Theme.tween(thumb, nil, { Size = UDim2.new(0, if dragging then 15 else 13, 0, if dragging then 15 else 13) })
+	end)
+	thumb.MouseLeave:Connect(function()
+		if not dragging then
+			Theme.tween(thumb, nil, { Size = UDim2.new(0, 12, 0, 12) })
+		end
+	end)
+
 	local menuConns = ModMenu.State.getConnections("menu")
 	table.insert(menuConns, bar.InputBegan:Connect(function(input)
+		if dragInput then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
 			dragging = true
+			Theme.tween(thumb, nil, { Size = UDim2.new(0, 15, 0, 15) })
+			updateFromPointer(input.Position.X)
 		end
 	end))
 	table.insert(menuConns, S.UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			if dragging then
-				dragging = false
-				pcall(ModMenu.Config.save)
-			end
+		if input == dragInput then
+			dragInput = nil
+			dragging = false
+			Theme.tween(thumb, nil, { Size = UDim2.new(0, 12, 0, 12) })
+			pcall(ModMenu.Config.save)
 		end
 	end))
 	table.insert(menuConns, S.UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local pct = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
-			setValue(min + (max - min) * pct)
+		local active = dragInput
+		if active and (input == active or (active.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement)) then
+			updateFromPointer(input.Position.X)
 		end
 	end))
 
@@ -735,18 +1104,32 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 	return row
 end
 
-local function section(parent: Instance, text: string)
+local function section(parent: Instance, text: string): Frame
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -8, 0, 24)
+	row.BackgroundTransparency = 1
+	row.Parent = parent
+
+	local tick = Instance.new("Frame")
+	tick.Size = UDim2.new(0, 3, 0, 12)
+	tick.Position = UDim2.new(0, 0, 0.5, -6)
+	tick.BackgroundColor3 = ModMenu.Theme.accent()
+	tick.BorderSizePixel = 0
+	Theme.corner(tick, 2)
+	tick.Parent = row
+
 	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -8, 0, 22)
+	lbl.Size = UDim2.new(1, -14, 1, 0)
+	lbl.Position = UDim2.new(0, 11, 0, 0)
 	lbl.BackgroundTransparency = 1
 	lbl.TextColor3 = Theme.muted
 	lbl.Font = Theme.font
 	lbl.TextSize = 13
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	lbl.Text = string.upper(text)
-	lbl.Parent = parent
+	lbl.Parent = row
 	Theme.textStroke(lbl, 0.7)
-	return lbl
+	return row
 end
 
 local function dropdown(parent: Instance, id: string, label: string, items: { string }, initial: string?, apply: ((string) -> ())?): Frame
@@ -773,10 +1156,15 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 	btn.TextColor3 = Theme.text
 	btn.Font = Theme.font
 	btn.TextSize = 13
+	btn.TextTruncate = Enum.TextTruncate.AtEnd
 	btn.BorderSizePixel = 0
-	Theme.corner(btn, 6)
+	btn.AutoButtonColor = false
+	Theme.corner(btn, 8)
+	Theme.gradient(btn)
+	Theme.stroke(btn, nil, 1)
 	Theme.textStroke(btn, 0.6)
 	btn.Parent = row
+	Theme.hover(btn)
 
 	local savedString = ModMenu.State.strings[id]
 	local selected = if savedString ~= nil then savedString else (initial or items[1] or "")
@@ -785,13 +1173,16 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 	local list = Instance.new("ScrollingFrame")
 	list.Size = UDim2.new(0.6, 0, 0, math.min(#items * 22, 160))
 	list.BackgroundColor3 = Theme.panel
+	list.BackgroundTransparency = 0.04
 	list.BorderSizePixel = 0
 	list.Visible = false
 	list.ZIndex = 200
-	list.ScrollBarThickness = 6
+	list.ScrollBarThickness = 4
+	list.ScrollBarImageTransparency = 0.4
 	list.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	list.CanvasSize = UDim2.new(0, 0, 0, #items * 22)
-	Theme.corner(list, 6)
+	Theme.corner(list, 8)
+	Theme.stroke(list, nil, 1)
 	local listLayout = Instance.new("UIListLayout")
 	listLayout.Padding = UDim.new(0, 1)
 	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -834,14 +1225,22 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 			b.Size = UDim2.new(1, 0, 0, 22)
 			b.LayoutOrder = i
 			b.BackgroundColor3 = Theme.surface
-			b.TextColor3 = Theme.text
+			b.TextColor3 = if item == selected then ModMenu.Theme.accent() else Theme.text
 			b.Font = Theme.font
 			b.TextSize = 13
 			b.Text = item
+			b.TextTruncate = Enum.TextTruncate.AtEnd
 			b.BorderSizePixel = 0
+			b.AutoButtonColor = false
 			b.Parent = list
 			Theme.textStroke(b, 0.6)
-			b.MouseButton1Click:Connect(function()
+			b.MouseEnter:Connect(function()
+				Theme.tween(b, nil, { BackgroundColor3 = Theme.surfaceHover })
+			end)
+			b.MouseLeave:Connect(function()
+				Theme.tween(b, nil, { BackgroundColor3 = Theme.surface })
+			end)
+			b.Activated:Connect(function()
 				selected = item
 				btn.Text = selected
 				setOpen(false)
@@ -861,7 +1260,7 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 		btn.Text = v
 	end
 
-	btn.MouseButton1Click:Connect(function()
+	btn.Activated:Connect(function()
 		if not open and ModMenu.UI.hideDropdowns then
 			ModMenu.UI.hideDropdowns() -- only one dropdown open at a time
 		end
@@ -908,16 +1307,15 @@ ModMenu.UI.Components = {
 local S = ModMenu.Services
 local UserInputService = S.UserInputService
 local Theme = ModMenu.Theme
-local C = ModMenu.UI.Components
--- Background picture resolution chain (verified approach):
---   1) getcustomasset()/getsynasset() -> an rbxasset://ExtraContent/... content
---      id rendered from a LOCAL file. This is the only path known to render
---      in ImageLabels on the Real executor (rbxassetid decals never load
---      there). The file must sit in the executor's workspace folder
---      (Real: its Workspace folder). Missing file -> pcall error -> next step.
---   2) BACKGROUND_ASSET_ID: an uploaded Decal id. Works on executors whose
---      ImageLabel loads rbxassetid; a load timeout falls back to solid.
---   3) Solid themed background.
+
+local function lighten(color: Color3, amount: number): Color3
+	return color:Lerp(Color3.new(1, 1, 1), amount)
+end
+
+-- Background image resolution chain (unchanged, live-verified on Real):
+--   1. getcustomasset over a local PNG in the executor's workspace folder.
+--   2. BACKGROUND_ASSET_ID uploaded decal.
+--   3. Solid themed background.
 local BACKGROUND_FILES = { "ModMenuBackground.png", "picture.png" } -- files in the executor's workspace folder
 local BACKGROUND_URL = ModMenu.Config.repoBase .. "picture.png"
 local BACKGROUND_ASSET_ID = "86915755447721"
@@ -1084,7 +1482,7 @@ screen.ResetOnSpawn = false
 local root = Instance.new("Frame")
 root.Name = "Root"
 root.Size = ModMenu.State.settings.menuSize
-root.Position = UDim2.new(0.5, -230, 0.5, -170)
+root.Position = UDim2.new(0.5, -250, 0.5, -180)
 root.BackgroundColor3 = Theme.background
 root.BackgroundTransparency = 0
 root.BorderSizePixel = 0
@@ -1093,11 +1491,17 @@ root.ClipsDescendants = true -- keeps the photo inside the rounded corners
 -- Consume mouse input over the window so "Click Teleport"/"Click Delete"
 -- (which filter on gameProcessed) ignore clicks on empty menu space too.
 root.Active = true
-Theme.corner(root, 10)
+Theme.corner(root, 12)
 root.Visible = false
 root.Parent = screen
 ModMenu.Menu.Root = root
 Theme.stroke(root, Theme.accent(), 1.5)
+
+-- Open/close animation scale: the whole window pops in with a short Back ease
+-- and shrinks away on close (see setOpen). Cheap - one number tween per toggle.
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = root
 
 -- Rendering rules below were verified live on the Real executor:
 --  * ZIndex is sorted across the WHOLE ScreenGui, not per subtree. A photo
@@ -1170,19 +1574,20 @@ end
 ModMenu.Menu.applyZOrder = applyZOrder
 
 local topBar = Instance.new("Frame")
-topBar.Size = UDim2.new(1, 0, 0, 30)
+topBar.Size = UDim2.new(1, 0, 0, 34)
 topBar.BackgroundColor3 = Theme.panel
-topBar.BackgroundTransparency = 0.3
+topBar.BackgroundTransparency = 0.25
 topBar.BorderSizePixel = 0
 topBar.ZIndex = 2
-Theme.corner(topBar, 10)
+Theme.corner(topBar, 12)
+Theme.gradient(topBar)
 topBar.Parent = root
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -90, 1, 0)
+title.Size = UDim2.new(1, -100, 1, 0)
 title.Position = UDim2.new(0, 12, 0, 0)
 title.BackgroundTransparency = 1
-title.Text = "MOD MENU"
+title.Text = "✿  MOD MENU"
 title.TextColor3 = Theme.text
 title.Font = Theme.font
 title.TextSize = Theme.titleText
@@ -1190,55 +1595,52 @@ title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = topBar
 Theme.textStroke(title, 0.6)
 
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.new(0, 24, 0, 24)
-closeBtn.Position = UDim2.new(1, -28, 0, 3)
-closeBtn.BackgroundColor3 = Theme.danger
-closeBtn.Text = "X"
-closeBtn.TextColor3 = Theme.text
-closeBtn.Font = Theme.font
-closeBtn.TextSize = 14
-closeBtn.BorderSizePixel = 0
-Theme.corner(closeBtn, 6)
-closeBtn.Parent = topBar
+local function titleButton(xOffset: number, text: string, textSize: number, baseColor: Color3): TextButton
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 22, 0, 22)
+	btn.Position = UDim2.new(1, xOffset, 0, 6)
+	btn.BackgroundColor3 = baseColor
+	btn.Text = text
+	btn.TextColor3 = Theme.text
+	btn.Font = Theme.font
+	btn.TextSize = textSize
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	Theme.corner(btn, 11)
+	btn.Parent = topBar
+	Theme.hover(btn, baseColor, lighten(baseColor, 0.25), Theme.surfaceDown)
+	return btn
+end
 
-local minBtn = Instance.new("TextButton")
-minBtn.Size = UDim2.new(0, 24, 0, 24)
-minBtn.Position = UDim2.new(1, -56, 0, 3)
-minBtn.BackgroundColor3 = Theme.surface
-minBtn.Text = "-"
-minBtn.TextColor3 = Theme.text
-minBtn.Font = Theme.font
-minBtn.TextSize = 18
-minBtn.BorderSizePixel = 0
-Theme.corner(minBtn, 6)
-minBtn.Parent = topBar
+local closeBtn = titleButton(-28, "✕", 12, Theme.danger)
+local minBtn = titleButton(-54, "–", 14, Theme.surface)
 
 local sidebar = Instance.new("ScrollingFrame")
-sidebar.Size = UDim2.new(0, 120, 1, -30)
-sidebar.Position = UDim2.new(0, 0, 0, 30)
+sidebar.Size = UDim2.new(0, 122, 1, -34)
+sidebar.Position = UDim2.new(0, 0, 0, 34)
 sidebar.BackgroundColor3 = Theme.panel
-sidebar.BackgroundTransparency = 0.3
+sidebar.BackgroundTransparency = 0.25
 sidebar.BorderSizePixel = 0
-sidebar.ScrollBarThickness = 4
+sidebar.ScrollBarThickness = 2
+sidebar.ScrollBarImageTransparency = 0.55
 sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
 sidebar.CanvasSize = UDim2.new(0, 0, 0, 0)
 sidebar.ZIndex = 2
 sidebar.Parent = root
 local sidebarLayout = Instance.new("UIListLayout")
-sidebarLayout.Padding = UDim.new(0, 4)
+sidebarLayout.Padding = UDim.new(0, 3)
 sidebarLayout.SortOrder = Enum.SortOrder.LayoutOrder
 sidebarLayout.Parent = sidebar
 local sidebarPad = Instance.new("UIPadding")
-sidebarPad.PaddingTop = UDim.new(0, 4)
+sidebarPad.PaddingTop = UDim.new(0, 5)
 sidebarPad.PaddingLeft = UDim.new(0, 4)
 sidebarPad.PaddingRight = UDim.new(0, 4)
 sidebarPad.PaddingBottom = UDim.new(0, 6)
 sidebarPad.Parent = sidebar
 
 local contentArea = Instance.new("Frame")
-contentArea.Size = UDim2.new(1, -120, 1, -30)
-contentArea.Position = UDim2.new(0, 120, 0, 30)
+contentArea.Size = UDim2.new(1, -122, 1, -34)
+contentArea.Position = UDim2.new(0, 122, 0, 34)
 contentArea.BackgroundTransparency = 1
 contentArea.ClipsDescendants = true
 contentArea.ZIndex = 2
@@ -1267,35 +1669,51 @@ local function makePanel(id: string)
 	p.Position = UDim2.new(0, 0, 0, 0)
 	p.BackgroundTransparency = 1
 	p.BorderSizePixel = 0
-	p.ScrollBarThickness = 6
+	p.ScrollBarThickness = 5
+	p.ScrollBarImageColor3 = Color3.fromRGB(150, 110, 135)
+	p.ScrollBarImageTransparency = 0.35
 	p.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	p.Visible = false
 	p.ZIndex = 3
 	p.Parent = contentArea
 	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 4)
+	layout.Padding = UDim.new(0, 5)
 	layout.SortOrder = Enum.SortOrder.LayoutOrder
 	layout.Parent = p
 	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 6)
-	pad.PaddingLeft = UDim.new(0, 6)
-	pad.PaddingRight = UDim.new(0, 8)
-	pad.PaddingBottom = UDim.new(0, 6)
+	pad.PaddingTop = UDim.new(0, 8)
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 8)
 	pad.Parent = p
 	ModMenu.Menu.Panels[id] = p
 	return p
 end
 
+local activeTabId = "home"
+
 local function switchTab(id: string)
 	if ModMenu.UI and ModMenu.UI.hideDropdowns then
 		ModMenu.UI.hideDropdowns()
 	end
+	activeTabId = id
 	for _, cat in categories do
 		local panel = ModMenu.Menu.Panels[cat.id]
 		if panel then panel.Visible = (cat.id == id) end
 		local btn = ModMenu.Menu.Buttons[cat.id]
 		if btn then
-			btn.BackgroundColor3 = (cat.id == id) and Theme.accent() or Theme.surface
+			local isActive = cat.id == id
+			Theme.tween(btn, Theme.tweenFast, {
+				BackgroundColor3 = Theme.accent(),
+				BackgroundTransparency = if isActive then 0 else 1,
+				TextColor3 = if isActive then Theme.text else Theme.textSecondary,
+			})
+			local indicator = btn:FindFirstChild("Indicator")
+			if indicator and indicator:IsA("Frame") then
+				Theme.tween(indicator, Theme.tweenFast, {
+					BackgroundTransparency = if isActive then 0 else 1,
+				})
+			end
 		end
 	end
 end
@@ -1303,70 +1721,127 @@ ModMenu.Menu.switchTab = switchTab
 
 for i, cat in categories do
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 26)
+	btn.Size = UDim2.new(1, -8, 0, 28)
 	btn.LayoutOrder = i
-	btn.BackgroundColor3 = Theme.surface
+	btn.BackgroundColor3 = Theme.accent()
+	btn.BackgroundTransparency = 1
 	btn.Text = cat.name
-	btn.TextColor3 = Theme.text
+	btn.TextColor3 = Theme.textSecondary
 	btn.Font = Theme.font
 	btn.TextSize = 13
 	btn.BorderSizePixel = 0
-	Theme.corner(btn, 6)
+	btn.AutoButtonColor = false
+	btn.TextTruncate = Enum.TextTruncate.AtEnd
+	Theme.corner(btn, 8)
 	btn.Parent = sidebar
 	Theme.textStroke(btn, 0.55)
+	-- Active-tab indicator: a small pill on the left edge, faded in/out.
+	local indicator = Instance.new("Frame")
+	indicator.Name = "Indicator"
+	indicator.Size = UDim2.new(0, 3, 0, 12)
+	indicator.Position = UDim2.new(0, 4, 0.5, -6)
+	indicator.BackgroundColor3 = Theme.text
+	indicator.BackgroundTransparency = 1
+	indicator.BorderSizePixel = 0
+	Theme.corner(indicator, 2)
+	indicator.Parent = btn
 	ModMenu.Menu.Buttons[cat.id] = btn
-	btn.MouseButton1Click:Connect(function() switchTab(cat.id) end)
+	btn.Activated:Connect(function() switchTab(cat.id) end)
+	-- Hover ghost: a translucent pink wash on inactive tabs only.
+	btn.MouseEnter:Connect(function()
+		if cat.id ~= activeTabId then
+			Theme.tween(btn, nil, { BackgroundTransparency = 0.6 })
+		end
+	end)
+	btn.MouseLeave:Connect(function()
+		if cat.id ~= activeTabId then
+			Theme.tween(btn, nil, { BackgroundTransparency = 1 })
+		end
+	end)
 	makePanel(cat.id)
 end
 
 local floating = Instance.new("TextButton")
-floating.Size = UDim2.new(0, 44, 0, 44)
-floating.Position = UDim2.new(0, 20, 0.5, -22)
+floating.Size = UDim2.new(0, 46, 0, 46)
+floating.Position = UDim2.new(0, 20, 0.5, -23)
 floating.BackgroundColor3 = Theme.accent()
-floating.Text = "MM"
+floating.Text = "✿"
 floating.TextColor3 = Theme.text
 floating.Font = Theme.font
-floating.TextSize = 16
+floating.TextSize = 20
 floating.Visible = false
 floating.Parent = screen
-Theme.corner(floating, 22)
+Theme.corner(floating, 23)
+Theme.gradient(floating)
+Theme.stroke(floating, Theme.knob, 1)
 Theme.textStroke(floating, 0.45)
+local floatScale = Instance.new("UIScale")
+floatScale.Scale = 1
+floatScale.Parent = floating
+floating.MouseEnter:Connect(function()
+	Theme.tween(floatScale, Theme.tweenFast, { Scale = 1.1 })
+end)
+floating.MouseLeave:Connect(function()
+	Theme.tween(floatScale, Theme.tweenFast, { Scale = 1 })
+end)
 ModMenu.Menu.Floating = floating
 
-local dragging = false
-local dragStart, startPos
+local drag: { input: InputObject, origin: Vector3, position: UDim2 }? = nil
 trackConnection(topBar.InputBegan:Connect(function(input)
+	if drag then return end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragStart = input.Position
-		startPos = root.Position
+		drag = { input = input, origin = input.Position, position = root.Position }
 	end
 end))
 trackConnection(UserInputService.InputChanged:Connect(function(input)
-	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-		local delta = input.Position - dragStart
+	local active = drag
+	if active and (input == active.input or (active.input.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseMovement)) then
+		local delta = input.Position - active.origin
+		local startPos = active.position
 		root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
 	end
 end))
 trackConnection(UserInputService.InputEnded:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = false
+	if drag and input == drag.input then
+		drag = nil
 	end
 end))
 
+-- Open/close with a short pop: scale 0.94 -> 1 on open, shrink then hide on
+-- close. closeToken invalidates a pending hide when the menu is re-opened
+-- mid-animation so the window can never get stuck invisible.
+local closeToken = 0
 local function setOpen(value: boolean)
 	ModMenu.Menu.Open = value
-	root.Visible = value
-	floating.Visible = not value
-	if not value and ModMenu.UI and ModMenu.UI.hideDropdowns then
-		ModMenu.UI.hideDropdowns()
+	closeToken += 1
+	local token = closeToken
+	if value then
+		root.Visible = true
+		uiScale.Scale = 0.94
+		Theme.tween(uiScale, Theme.tweenPop, { Scale = 1 })
+		floating.Visible = false
+	else
+		drag = nil
+		if ModMenu.UI and ModMenu.UI.hideDropdowns then
+			ModMenu.UI.hideDropdowns()
+		end
+		floating.Visible = true
+		floatScale.Scale = 0.7
+		Theme.tween(floatScale, Theme.tweenPop, { Scale = 1 })
+		Theme.tween(uiScale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.94 })
+		task.delay(0.15, function()
+			if closeToken == token and not ModMenu.Menu.Open then
+				root.Visible = false
+			end
+		end)
 	end
 end
 ModMenu.Menu.setOpen = setOpen
 
-closeBtn.MouseButton1Click:Connect(function() setOpen(false) end)
-minBtn.MouseButton1Click:Connect(function() setOpen(false) end)
-floating.MouseButton1Click:Connect(function() setOpen(true) end)
+closeBtn.Activated:Connect(function() setOpen(false) end)
+minBtn.Activated:Connect(function() setOpen(false) end)
+floating.Activated:Connect(function() setOpen(true) end)
 
 trackConnection(S.UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end
@@ -1444,58 +1919,109 @@ ModMenu.Features.Movement.setGravity = function(value: number)
 	Workspace.Gravity = value
 end
 
+-- ---------------------------------------------------------------------------
+-- Fly
+--
+-- Camera-relative WASD, Space/Shift for altitude. Prefers the modern
+-- LinearVelocity constraint (with an Attachment) and falls back to the
+-- classic BodyVelocity when the constraint is unavailable. The target
+-- velocity is exp-smoothed toward the input direction each frame, so
+-- starts/stops/direction changes glide instead of snapping, and stays
+-- framerate-independent. Both mover and attachment are destroyed on toggle
+-- off and recreated on a fresh character after respawn.
+-- ---------------------------------------------------------------------------
+
+local FLY_SMOOTHING = 9 -- per-second lerp rate; higher = snappier
+local FLY_MOVER_NAME = "ModMenuFlyVelocity"
+local FLY_ATTACH_NAME = "ModMenuFlyAttach"
+
+-- Destroy any mover/attachment left on a root part (idempotent).
+local function destroyFlyMover(r: BasePart?)
+	if not r then return end
+	local mover = r:FindFirstChild(FLY_MOVER_NAME)
+	if mover then mover:Destroy() end
+	local att = r:FindFirstChild(FLY_ATTACH_NAME)
+	if att then att:Destroy() end
+end
+
+local function makeFlyMover(r: BasePart): (any, Attachment?)
+	local ok, mover, attachment = pcall(function(): (LinearVelocity, Attachment)
+		local att = Instance.new("Attachment")
+		att.Name = FLY_ATTACH_NAME
+		att.Parent = r
+		local lv = Instance.new("LinearVelocity")
+		lv.Name = FLY_MOVER_NAME
+		lv.Attachment0 = att
+		lv.RelativeTo = Enum.ActuatorRelativeTo.World
+		lv.ForceLimitsEnabled = true
+		lv.MaxForce = 1e6
+		lv.VectorVelocity = Vector3.zero
+		lv.Parent = r
+		return lv, att
+	end)
+	if ok and mover and attachment then
+		return mover, attachment
+	end
+	-- Fallback: classic BodyVelocity mover.
+	local bv = Instance.new("BodyVelocity")
+	bv.Name = FLY_MOVER_NAME
+	bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+	bv.Velocity = Vector3.zero
+	bv.Parent = r
+	return bv, nil
+end
+
 ModMenu.Features.Movement.fly = function(enabled: boolean)
 	local id = "movement.fly"
 	ModMenu.State.clearConnections(id)
 	if not enabled then
+		destroyFlyMover(root())
 		local h = hum()
 		if h then
 			h:ChangeState(Enum.HumanoidStateType.GettingUp)
 		end
-		local r = root()
-		local bv = r and r:FindFirstChild("ModMenuFlyVelocity")
-		if bv then bv:Destroy() end
 		return
 	end
-	local function makeFlyMover(r: BasePart): BodyVelocity
-		local bv = Instance.new("BodyVelocity")
-		bv.Name = "ModMenuFlyVelocity"
-		bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
-		bv.Velocity = Vector3.zero
-		bv.Parent = r
-		return bv
-	end
 
-	local bodyVelocity: BodyVelocity? = nil
+	local mover: any = nil
+	local attachment: Attachment? = nil
 	local r0 = root()
-	if r0 then bodyVelocity = makeFlyMover(r0) end
+	if r0 then
+		mover, attachment = makeFlyMover(r0)
+	end
+	local current = Vector3.zero
 
-	local conn = RunService.RenderStepped:Connect(function()
+	local conn = RunService.RenderStepped:Connect(function(dt: number)
 		local r2 = root()
 		local h2 = hum()
 		if not r2 or not h2 then return end
-		-- The old character (with its BodyVelocity) is destroyed on respawn, so
-		-- recreate the mover on the new root. Re-parenting a destroyed instance
-		-- errors every frame and leaves Fly dead until it is toggled off/on.
-		if not bodyVelocity or not bodyVelocity.Parent then
-			bodyVelocity = makeFlyMover(r2)
-		elseif bodyVelocity.Parent ~= r2 then
-			bodyVelocity.Parent = r2
+		-- The old character (with its mover + attachment) is destroyed on
+		-- respawn, so recreate them on the new root. Re-parenting a destroyed
+		-- instance errors every frame and kills Fly until it is toggled off/on.
+		if not mover or mover.Parent == nil then
+			destroyFlyMover(r2)
+			mover, attachment = makeFlyMover(r2)
+		elseif mover.Parent ~= r2 then
+			mover.Parent = r2
 		end
 		local cam = S.Workspace.CurrentCamera
-		if not cam then return end
+		if not cam or not mover then return end
 		local direction = Vector3.zero
 		if UserInputService:IsKeyDown(Enum.KeyCode.W) then direction += cam.CFrame.LookVector end
 		if UserInputService:IsKeyDown(Enum.KeyCode.S) then direction -= cam.CFrame.LookVector end
 		if UserInputService:IsKeyDown(Enum.KeyCode.A) then direction -= cam.CFrame.RightVector end
 		if UserInputService:IsKeyDown(Enum.KeyCode.D) then direction += cam.CFrame.RightVector end
-		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.new(0, 1, 0) end
-		if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then direction -= Vector3.new(0, 1, 0) end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.yAxis end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then direction -= Vector3.yAxis end
 		local speed = ModMenu.State.numbers["movement.flySpeed"] or 60
-		if direction.Magnitude > 0 then
-			bodyVelocity.Velocity = direction.Unit * speed
+		local target = if direction.Magnitude > 0 then direction.Unit * speed else Vector3.zero
+		-- Exp-decay lerp: framerate independent smoothing.
+		local alpha = 1 - math.exp(-FLY_SMOOTHING * dt)
+		current = current:Lerp(target, alpha)
+		if mover:IsA("LinearVelocity") then
+			mover.VectorVelocity = current
 		else
-			bodyVelocity.Velocity = Vector3.zero
+			mover.Velocity = current
 		end
 		h2:ChangeState(Enum.HumanoidStateType.Physics)
 	end)
@@ -1541,6 +2067,10 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 		local r = root()
 		local bp = r and r:FindFirstChild("ModMenuFloat")
 		if bp then bp:Destroy() end
+		local h = hum()
+		if h then
+			h:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
 		return
 	end
 	local function makeFloatMover(r: BasePart): BodyPosition
@@ -1607,7 +2137,9 @@ ModMenu.Features.Movement.clickTeleport = function(enabled: boolean)
 	local id = "utility.clickTP" -- match the UI toggle id in init.luau
 	ModMenu.State.clearConnections(id)
 	if not enabled then return end
-	local mouse = S.Players.LocalPlayer:GetMouse()
+	local lp = S.Players.LocalPlayer
+	if not lp then return end
+	local mouse = lp:GetMouse()
 	-- Use UserInputService (not mouse.Button1Down) so a click already consumed by
 	-- the menu/GUI reports gameProcessed and is ignored. Otherwise clicking any
 	-- menu button teleported you to the world behind the window.
@@ -1685,14 +2217,14 @@ table.insert(ModMenu.State.getConnections("movement.respawn"), S.Players.LocalPl
 	local h = character:WaitForChild("Humanoid", 5)
 	if not h or not h:IsA("Humanoid") then return end
 	if ModMenu.State.touched["player.walkspeed"] then
-		h.WalkSpeed = ModMenu.State.numbers["player.walkspeed"]
+		h.WalkSpeed = ModMenu.State.numbers["player.walkspeed"] or 16
 	end
 	if ModMenu.State.touched["player.jumppower"] then
 		h.UseJumpPower = true
-		h.JumpPower = ModMenu.State.numbers["player.jumppower"]
+		h.JumpPower = ModMenu.State.numbers["player.jumppower"] or 50
 	end
 	if ModMenu.State.touched["character.hipHeight"] then
-		h.HipHeight = ModMenu.State.numbers["character.hipHeight"]
+		h.HipHeight = ModMenu.State.numbers["character.hipHeight"] or 2
 	end
 end))
 
@@ -1785,6 +2317,10 @@ ModMenu.Features.Visual.esp = function(enabled: boolean)
 		end
 		return
 	end
+	local function removeHighlight(char: Model?)
+		local old = char and char:FindFirstChild("ModMenuESP")
+		if old then old:Destroy() end
+	end
 	local function applyTo(char: Model)
 		local existing = char:FindFirstChild("ModMenuESP")
 		if existing then return end
@@ -1793,11 +2329,18 @@ ModMenu.Features.Visual.esp = function(enabled: boolean)
 		hl.FillTransparency = 0.5
 		hl.OutlineTransparency = 0
 		hl.FillColor = ModMenu.Theme.accent()
+		hl.OutlineColor = Color3.new(1, 1, 1)
 		hl.Parent = char
 	end
 	for _, p in S.Players:GetPlayers() do
 		if p ~= S.Players.LocalPlayer and p.Character then applyTo(p.Character) end
 	end
+	-- Clean up when a player leaves: some games keep a character around after
+	-- its player disconnects, and the highlight would linger on it.
+	local removing = S.Players.PlayerRemoving:Connect(function(p)
+		removeHighlight(p.Character)
+	end)
+	table.insert(ModMenu.State.getConnections(id), removing)
 	-- The Heartbeat pass already adds/removes highlights for every player,
 	-- including respawns and joins, so no per-player CharacterAdded tracking is
 	-- needed (that would leak a connection for every player who left).
@@ -1815,8 +2358,7 @@ ModMenu.Features.Visual.esp = function(enabled: boolean)
 				if ModMenu.State.toggles["visual.esp"] then
 					applyTo(p.Character)
 				else
-					local old = p.Character:FindFirstChild("ModMenuESP")
-					if old then old:Destroy() end
+					removeHighlight(p.Character)
 				end
 			end
 		end
@@ -1850,14 +2392,23 @@ end
 
 ModMenu.Features.Character.platformStand = function(enabled: boolean)
 	local h = hum()
-	if not h then return end
 	if enabled then
+		if not h then return end
 		ModMenu.State.originalPlatformStand[h] = h.PlatformStand
 		h.PlatformStand = true
 	else
-		local original = ModMenu.State.originalPlatformStand[h]
-		h.PlatformStand = if original ~= nil then original else false
-		ModMenu.State.originalPlatformStand[h] = nil
+		if h then
+			local original = ModMenu.State.originalPlatformStand[h]
+			h.PlatformStand = if original ~= nil then original else false
+			ModMenu.State.originalPlatformStand[h] = nil
+		end
+		-- Drop entries for humanoids that no longer exist (old characters) so
+		-- the table cannot grow across respawns.
+		for humanoid in ModMenu.State.originalPlatformStand do
+			if humanoid.Parent == nil then
+				ModMenu.State.originalPlatformStand[humanoid] = nil
+			end
+		end
 	end
 end
 
@@ -1956,9 +2507,9 @@ ModMenu.Features.Character.refreshLimbs = refreshLimbs
 
 ModMenu.Features.Character.invisible = function(enabled: boolean)
 	local c = char()
-	if not c then return end
-	local h = c:FindFirstChildOfClass("Humanoid")
+	local h = c and c:FindFirstChildOfClass("Humanoid")
 	if enabled then
+		if not c then return end
 		for _, part in c:GetDescendants() do
 			if part:IsA("BasePart") or part:IsA("Decal") then
 				if ModMenu.State.invisibleOriginal[part] == nil then
@@ -1980,6 +2531,9 @@ ModMenu.Features.Character.invisible = function(enabled: boolean)
 			h.HealthDisplayDistance = 0
 		end
 	else
+		-- Restore even without a live character: saved parts may still exist
+		-- (toggled off mid-respawn) and the table must be cleared either way,
+		-- otherwise stale snapshots accumulate across respawns.
 		for part, value in ModMenu.State.invisibleOriginal do
 			if part and part.Parent then
 				part.Transparency = value
@@ -1996,8 +2550,8 @@ end
 
 ModMenu.Features.Character.blockHats = function(enabled: boolean)
 	local c = char()
-	if not c then return end
 	if enabled then
+		if not c then return end
 		for _, accessory in c:GetChildren() do
 			if accessory:IsA("Accessory") or accessory:IsA("Hat") then
 				for _, descendant in accessory:GetDescendants() do
@@ -2018,9 +2572,12 @@ ModMenu.Features.Character.blockHats = function(enabled: boolean)
 			end
 		end
 	else
+		-- Run the restore even when the character is gone: detached meshes /
+		-- faded parts may still exist, and the tables must be cleared. pcall
+		-- guards re-parenting when the original accessory was destroyed.
 		for mesh, parent in ModMenu.State.blockedHatMeshes do
 			if mesh and parent then
-				mesh.Parent = parent
+				pcall(function() mesh.Parent = parent end)
 			end
 		end
 		table.clear(ModMenu.State.blockedHatMeshes)
@@ -2137,12 +2694,16 @@ ModMenu.Features.Utility.toolGrabber = function(enabled: boolean)
 	end
 	grab()
 	local conn = S.Workspace.ChildAdded:Connect(function(child)
-		if enabled and (child:IsA("Tool") or child:IsA("HopperBin")) then
-			task.wait()
-			local lp = S.Players.LocalPlayer
-			if not lp then return end
-			local bp = lp:FindFirstChild("Backpack")
-			if bp then pcall(function() child.Parent = bp end) end
+		if child:IsA("Tool") or child:IsA("HopperBin") then
+			-- task.defer instead of task.wait: still runs after the child is
+			-- fully parented, but never yields inside the event handler.
+			task.defer(function()
+				if not enabled then return end
+				local lp = S.Players.LocalPlayer
+				if not lp then return end
+				local bp = lp:FindFirstChild("Backpack")
+				if bp then pcall(function() child.Parent = bp end) end
+			end)
 		end
 	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
@@ -2229,7 +2790,15 @@ ModMenu.Features.Utility.reach = function(enabled: boolean)
 		end
 	end
 	applyReach()
-	local conn = S.RunService.Heartbeat:Connect(applyReach)
+	-- Throttled Heartbeat sweep: resizing handles every frame is wasted work
+	-- for a tool that changes only on equip.
+	local nextScan = 0
+	local conn = S.RunService.Heartbeat:Connect(function()
+		local now = os.clock()
+		if now < nextScan then return end
+		nextScan = now + 0.1
+		applyReach()
+	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
 end
 
@@ -2840,12 +3409,11 @@ ModMenu.Features.Interaction.touchInterestLoop = function(enabled: boolean)
 				-- Never fire touch events on our own character.
 				if char and (part == char or part:IsDescendantOf(char)) then continue end
 				local toucher = if r and r.Parent then r else part
-				pcall(function()
-					-- Signature is (partBeingTouched, toucher, state). Passing the
-					-- root first fired Touched on ourselves, never on the target.
-					fire(part, toucher, 0) -- touch begin
-					fire(part, toucher, 1) -- touch end
-				end)
+				-- Signature is (partBeingTouched, toucher, state). Passing the
+				-- root first fired Touched on ourselves, never on the target.
+				-- Direct pcall(fire, ...) avoids a fresh closure per part.
+				pcall(fire, part, toucher, 0) -- touch begin
+				pcall(fire, part, toucher, 1) -- touch end
 				fired += 1
 			end
 		end

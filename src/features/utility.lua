@@ -71,12 +71,16 @@ ModMenu.Features.Utility.toolGrabber = function(enabled: boolean)
 	end
 	grab()
 	local conn = S.Workspace.ChildAdded:Connect(function(child)
-		if enabled and (child:IsA("Tool") or child:IsA("HopperBin")) then
-			task.wait()
-			local lp = S.Players.LocalPlayer
-			if not lp then return end
-			local bp = lp:FindFirstChild("Backpack")
-			if bp then pcall(function() child.Parent = bp end) end
+		if child:IsA("Tool") or child:IsA("HopperBin") then
+			-- task.defer instead of task.wait: still runs after the child is
+			-- fully parented, but never yields inside the event handler.
+			task.defer(function()
+				if not enabled then return end
+				local lp = S.Players.LocalPlayer
+				if not lp then return end
+				local bp = lp:FindFirstChild("Backpack")
+				if bp then pcall(function() child.Parent = bp end) end
+			end)
 		end
 	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
@@ -163,7 +167,15 @@ ModMenu.Features.Utility.reach = function(enabled: boolean)
 		end
 	end
 	applyReach()
-	local conn = S.RunService.Heartbeat:Connect(applyReach)
+	-- Throttled Heartbeat sweep: resizing handles every frame is wasted work
+	-- for a tool that changes only on equip.
+	local nextScan = 0
+	local conn = S.RunService.Heartbeat:Connect(function()
+		local now = os.clock()
+		if now < nextScan then return end
+		nextScan = now + 0.1
+		applyReach()
+	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
 end
 

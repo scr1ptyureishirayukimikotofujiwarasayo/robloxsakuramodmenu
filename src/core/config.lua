@@ -143,7 +143,7 @@ ModMenu.Config = {
 	reset = function()
 		-- Back to first-run defaults in memory. Does not touch the file.
 		ModMenu.State.settings.openKey = Enum.KeyCode.RightShift
-		ModMenu.State.settings.accent = Color3.fromRGB(210, 50, 75)
+		ModMenu.State.settings.accent = Color3.fromRGB(255, 143, 180)
 		ModMenu.State.settings.autoSave = true
 		ModMenu.State.settings.rememberToggles = false
 		table.clear(ModMenu.State.toggles)

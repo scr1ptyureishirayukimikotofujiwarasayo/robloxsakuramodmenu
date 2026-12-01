@@ -3,16 +3,15 @@
 local S = ModMenu.Services
 local UserInputService = S.UserInputService
 local Theme = ModMenu.Theme
-local C = ModMenu.UI.Components
--- Background picture resolution chain (verified approach):
---   1) getcustomasset()/getsynasset() -> an rbxasset://ExtraContent/... content
---      id rendered from a LOCAL file. This is the only path known to render
---      in ImageLabels on the Real executor (rbxassetid decals never load
---      there). The file must sit in the executor's workspace folder
---      (Real: its Workspace folder). Missing file -> pcall error -> next step.
---   2) BACKGROUND_ASSET_ID: an uploaded Decal id. Works on executors whose
---      ImageLabel loads rbxassetid; a load timeout falls back to solid.
---   3) Solid themed background.
+
+local function lighten(color: Color3, amount: number): Color3
+	return color:Lerp(Color3.new(1, 1, 1), amount)
+end
+
+-- Background image resolution chain (unchanged, live-verified on Real):
+--   1. getcustomasset over a local PNG in the executor's workspace folder.
+--   2. BACKGROUND_ASSET_ID uploaded decal.
+--   3. Solid themed background.
 local BACKGROUND_FILES = { "ModMenuBackground.png", "picture.png" } -- files in the executor's workspace folder
 local BACKGROUND_URL = ModMenu.Config.repoBase .. "picture.png"
 local BACKGROUND_ASSET_ID = "86915755447721"
@@ -179,7 +178,7 @@ screen.ResetOnSpawn = false
 local root = Instance.new("Frame")
 root.Name = "Root"
 root.Size = ModMenu.State.settings.menuSize
-root.Position = UDim2.new(0.5, -230, 0.5, -170)
+root.Position = UDim2.new(0.5, -250, 0.5, -180)
 root.BackgroundColor3 = Theme.background
 root.BackgroundTransparency = 0
 root.BorderSizePixel = 0
@@ -188,11 +187,17 @@ root.ClipsDescendants = true -- keeps the photo inside the rounded corners
 -- Consume mouse input over the window so "Click Teleport"/"Click Delete"
 -- (which filter on gameProcessed) ignore clicks on empty menu space too.
 root.Active = true
-Theme.corner(root, 10)
+Theme.corner(root, 12)
 root.Visible = false
 root.Parent = screen
 ModMenu.Menu.Root = root
 Theme.stroke(root, Theme.accent(), 1.5)
+
+-- Open/close animation scale: the whole window pops in with a short Back ease
+-- and shrinks away on close (see setOpen). Cheap - one number tween per toggle.
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = root
 
 -- Rendering rules below were verified live on the Real executor:
 --  * ZIndex is sorted across the WHOLE ScreenGui, not per subtree. A photo
@@ -265,19 +270,20 @@ end
 ModMenu.Menu.applyZOrder = applyZOrder
 
 local topBar = Instance.new("Frame")
-topBar.Size = UDim2.new(1, 0, 0, 30)
+topBar.Size = UDim2.new(1, 0, 0, 34)
 topBar.BackgroundColor3 = Theme.panel
-topBar.BackgroundTransparency = 0.3
+topBar.BackgroundTransparency = 0.25
 topBar.BorderSizePixel = 0
 topBar.ZIndex = 2
-Theme.corner(topBar, 10)
+Theme.corner(topBar, 12)
+Theme.gradient(topBar)
 topBar.Parent = root
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -90, 1, 0)
+title.Size = UDim2.new(1, -100, 1, 0)
 title.Position = UDim2.new(0, 12, 0, 0)
 title.BackgroundTransparency = 1
-title.Text = "MOD MENU"
+title.Text = "✿  MOD MENU"
 title.TextColor3 = Theme.text
 title.Font = Theme.font
 title.TextSize = Theme.titleText
@@ -285,55 +291,52 @@ title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = topBar
 Theme.textStroke(title, 0.6)
 
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.new(0, 24, 0, 24)
-closeBtn.Position = UDim2.new(1, -28, 0, 3)
-closeBtn.BackgroundColor3 = Theme.danger
-closeBtn.Text = "X"
-closeBtn.TextColor3 = Theme.text
-closeBtn.Font = Theme.font
-closeBtn.TextSize = 14
-closeBtn.BorderSizePixel = 0
-Theme.corner(closeBtn, 6)
-closeBtn.Parent = topBar
+local function titleButton(xOffset: number, text: string, textSize: number, baseColor: Color3): TextButton
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 22, 0, 22)
+	btn.Position = UDim2.new(1, xOffset, 0, 6)
+	btn.BackgroundColor3 = baseColor
+	btn.Text = text
+	btn.TextColor3 = Theme.text
+	btn.Font = Theme.font
+	btn.TextSize = textSize
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	Theme.corner(btn, 11)
+	btn.Parent = topBar
+	Theme.hover(btn, baseColor, lighten(baseColor, 0.25), Theme.surfaceDown)
+	return btn
+end
 
-local minBtn = Instance.new("TextButton")
-minBtn.Size = UDim2.new(0, 24, 0, 24)
-minBtn.Position = UDim2.new(1, -56, 0, 3)
-minBtn.BackgroundColor3 = Theme.surface
-minBtn.Text = "-"
-minBtn.TextColor3 = Theme.text
-minBtn.Font = Theme.font
-minBtn.TextSize = 18
-minBtn.BorderSizePixel = 0
-Theme.corner(minBtn, 6)
-minBtn.Parent = topBar
+local closeBtn = titleButton(-28, "✕", 12, Theme.danger)
+local minBtn = titleButton(-54, "–", 14, Theme.surface)
 
 local sidebar = Instance.new("ScrollingFrame")
-sidebar.Size = UDim2.new(0, 120, 1, -30)
-sidebar.Position = UDim2.new(0, 0, 0, 30)
+sidebar.Size = UDim2.new(0, 122, 1, -34)
+sidebar.Position = UDim2.new(0, 0, 0, 34)
 sidebar.BackgroundColor3 = Theme.panel
-sidebar.BackgroundTransparency = 0.3
+sidebar.BackgroundTransparency = 0.25
 sidebar.BorderSizePixel = 0
-sidebar.ScrollBarThickness = 4
+sidebar.ScrollBarThickness = 2
+sidebar.ScrollBarImageTransparency = 0.55
 sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
 sidebar.CanvasSize = UDim2.new(0, 0, 0, 0)
 sidebar.ZIndex = 2
 sidebar.Parent = root
 local sidebarLayout = Instance.new("UIListLayout")
-sidebarLayout.Padding = UDim.new(0, 4)
+sidebarLayout.Padding = UDim.new(0, 3)
 sidebarLayout.SortOrder = Enum.SortOrder.LayoutOrder
 sidebarLayout.Parent = sidebar
 local sidebarPad = Instance.new("UIPadding")
-sidebarPad.PaddingTop = UDim.new(0, 4)
+sidebarPad.PaddingTop = UDim.new(0, 5)
 sidebarPad.PaddingLeft = UDim.new(0, 4)
 sidebarPad.PaddingRight = UDim.new(0, 4)
 sidebarPad.PaddingBottom = UDim.new(0, 6)
 sidebarPad.Parent = sidebar
 
 local contentArea = Instance.new("Frame")
-contentArea.Size = UDim2.new(1, -120, 1, -30)
-contentArea.Position = UDim2.new(0, 120, 0, 30)
+contentArea.Size = UDim2.new(1, -122, 1, -34)
+contentArea.Position = UDim2.new(0, 122, 0, 34)
 contentArea.BackgroundTransparency = 1
 contentArea.ClipsDescendants = true
 contentArea.ZIndex = 2
@@ -362,35 +365,51 @@ local function makePanel(id: string)
 	p.Position = UDim2.new(0, 0, 0, 0)
 	p.BackgroundTransparency = 1
 	p.BorderSizePixel = 0
-	p.ScrollBarThickness = 6
+	p.ScrollBarThickness = 5
+	p.ScrollBarImageColor3 = Color3.fromRGB(150, 110, 135)
+	p.ScrollBarImageTransparency = 0.35
 	p.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	p.Visible = false
 	p.ZIndex = 3
 	p.Parent = contentArea
 	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 4)
+	layout.Padding = UDim.new(0, 5)
 	layout.SortOrder = Enum.SortOrder.LayoutOrder
 	layout.Parent = p
 	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 6)
-	pad.PaddingLeft = UDim.new(0, 6)
-	pad.PaddingRight = UDim.new(0, 8)
-	pad.PaddingBottom = UDim.new(0, 6)
+	pad.PaddingTop = UDim.new(0, 8)
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 8)
 	pad.Parent = p
 	ModMenu.Menu.Panels[id] = p
 	return p
 end
 
+local activeTabId = "home"
+
 local function switchTab(id: string)
 	if ModMenu.UI and ModMenu.UI.hideDropdowns then
 		ModMenu.UI.hideDropdowns()
 	end
+	activeTabId = id
 	for _, cat in categories do
 		local panel = ModMenu.Menu.Panels[cat.id]
 		if panel then panel.Visible = (cat.id == id) end
 		local btn = ModMenu.Menu.Buttons[cat.id]
 		if btn then
-			btn.BackgroundColor3 = (cat.id == id) and Theme.accent() or Theme.surface
+			local isActive = cat.id == id
+			Theme.tween(btn, Theme.tweenFast, {
+				BackgroundColor3 = Theme.accent(),
+				BackgroundTransparency = if isActive then 0 else 1,
+				TextColor3 = if isActive then Theme.text else Theme.textSecondary,
+			})
+			local indicator = btn:FindFirstChild("Indicator")
+			if indicator and indicator:IsA("Frame") then
+				Theme.tween(indicator, Theme.tweenFast, {
+					BackgroundTransparency = if isActive then 0 else 1,
+				})
+			end
 		end
 	end
 end
@@ -398,34 +417,69 @@ ModMenu.Menu.switchTab = switchTab
 
 for i, cat in categories do
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 26)
+	btn.Size = UDim2.new(1, -8, 0, 28)
 	btn.LayoutOrder = i
-	btn.BackgroundColor3 = Theme.surface
+	btn.BackgroundColor3 = Theme.accent()
+	btn.BackgroundTransparency = 1
 	btn.Text = cat.name
-	btn.TextColor3 = Theme.text
+	btn.TextColor3 = Theme.textSecondary
 	btn.Font = Theme.font
 	btn.TextSize = 13
 	btn.BorderSizePixel = 0
-	Theme.corner(btn, 6)
+	btn.AutoButtonColor = false
+	btn.TextTruncate = Enum.TextTruncate.AtEnd
+	Theme.corner(btn, 8)
 	btn.Parent = sidebar
 	Theme.textStroke(btn, 0.55)
+	-- Active-tab indicator: a small pill on the left edge, faded in/out.
+	local indicator = Instance.new("Frame")
+	indicator.Name = "Indicator"
+	indicator.Size = UDim2.new(0, 3, 0, 12)
+	indicator.Position = UDim2.new(0, 4, 0.5, -6)
+	indicator.BackgroundColor3 = Theme.text
+	indicator.BackgroundTransparency = 1
+	indicator.BorderSizePixel = 0
+	Theme.corner(indicator, 2)
+	indicator.Parent = btn
 	ModMenu.Menu.Buttons[cat.id] = btn
 	btn.Activated:Connect(function() switchTab(cat.id) end)
+	-- Hover ghost: a translucent pink wash on inactive tabs only.
+	btn.MouseEnter:Connect(function()
+		if cat.id ~= activeTabId then
+			Theme.tween(btn, nil, { BackgroundTransparency = 0.6 })
+		end
+	end)
+	btn.MouseLeave:Connect(function()
+		if cat.id ~= activeTabId then
+			Theme.tween(btn, nil, { BackgroundTransparency = 1 })
+		end
+	end)
 	makePanel(cat.id)
 end
 
 local floating = Instance.new("TextButton")
-floating.Size = UDim2.new(0, 44, 0, 44)
-floating.Position = UDim2.new(0, 20, 0.5, -22)
+floating.Size = UDim2.new(0, 46, 0, 46)
+floating.Position = UDim2.new(0, 20, 0.5, -23)
 floating.BackgroundColor3 = Theme.accent()
-floating.Text = "MM"
+floating.Text = "✿"
 floating.TextColor3 = Theme.text
 floating.Font = Theme.font
-floating.TextSize = 16
+floating.TextSize = 20
 floating.Visible = false
 floating.Parent = screen
-Theme.corner(floating, 22)
+Theme.corner(floating, 23)
+Theme.gradient(floating)
+Theme.stroke(floating, Theme.knob, 1)
 Theme.textStroke(floating, 0.45)
+local floatScale = Instance.new("UIScale")
+floatScale.Scale = 1
+floatScale.Parent = floating
+floating.MouseEnter:Connect(function()
+	Theme.tween(floatScale, Theme.tweenFast, { Scale = 1.1 })
+end)
+floating.MouseLeave:Connect(function()
+	Theme.tween(floatScale, Theme.tweenFast, { Scale = 1 })
+end)
 ModMenu.Menu.Floating = floating
 
 local drag: { input: InputObject, origin: Vector3, position: UDim2 }? = nil
@@ -450,15 +504,33 @@ trackConnection(UserInputService.InputEnded:Connect(function(input)
 	end
 end))
 
+-- Open/close with a short pop: scale 0.94 -> 1 on open, shrink then hide on
+-- close. closeToken invalidates a pending hide when the menu is re-opened
+-- mid-animation so the window can never get stuck invisible.
+local closeToken = 0
 local function setOpen(value: boolean)
 	ModMenu.Menu.Open = value
-	root.Visible = value
-	floating.Visible = not value
-	if not value then
+	closeToken += 1
+	local token = closeToken
+	if value then
+		root.Visible = true
+		uiScale.Scale = 0.94
+		Theme.tween(uiScale, Theme.tweenPop, { Scale = 1 })
+		floating.Visible = false
+	else
 		drag = nil
 		if ModMenu.UI and ModMenu.UI.hideDropdowns then
 			ModMenu.UI.hideDropdowns()
 		end
+		floating.Visible = true
+		floatScale.Scale = 0.7
+		Theme.tween(floatScale, Theme.tweenPop, { Scale = 1 })
+		Theme.tween(uiScale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.94 })
+		task.delay(0.15, function()
+			if closeToken == token and not ModMenu.Menu.Open then
+				root.Visible = false
+			end
+		end)
 	end
 end
 ModMenu.Menu.setOpen = setOpen

@@ -1,4 +1,4 @@
-# Mod Menu 0.4.6
+# Mod Menu 0.5.0
 
 Client-side Roblox mod menu generated from the supplied source files.
 
@@ -23,7 +23,8 @@ Client-side Roblox mod menu generated from the supplied source files.
 - **Home** - About text, `Copy Position`, `Fullbright` shortcut.
 - **Player** - `WalkSpeed`, `JumpPower` and `Gravity` sliders, plus waypoint save and
   "teleport to last".
-- **Movement** - `Fly` (with a fly-speed slider), `Noclip`, `Float Platform`.
+- **Movement** - `Fly` (camera-relative WASD + Space/Shift for altitude, with a
+  fly-speed slider; velocity is smoothed so it glides), `Noclip`, `Float Platform`.
 - **Visual** - Player ESP (Highlight), `Fullbright`, `Remove Fog`, Field of View, Clock Time.
 - **World** - `Anti-Lag / Low Graphics`, `Rejoin`.
 - **Teleport** - `Teleport to Spawn`, `Copy Position`, `Rejoin Server`.
@@ -40,6 +41,11 @@ Client-side Roblox mod menu generated from the supplied source files.
 
 ## Notes
 
+- **UI:** sakura-pink theme with animated switch toggles, slider thumbs +
+  value labels, active-tab indicator, tweened hover/press animations,
+  pop-in/out window animation, and slide-in toast notifications (stacking,
+  auto-dismiss; engine notifications as fallback). The default accent is
+  sakura pink; the save format is unchanged.
 - **Background image:** the menu loads `ModMenuBackground.png` (or `picture.png`) from the
   executor's workspace folder via `getcustomasset` (Real: its Workspace
   folder), auto-downloading `picture.png` into `ModMenuBackground.png` if missing.

@@ -1,4 +1,4 @@
-# Mod Menu 0.4.6
+# Mod Menu 0.5.0
 
 Client-side Roblox mod menu generated from the supplied source files.
 
@@ -24,7 +24,8 @@ The menu is organised into tabs. What each one currently does:
 
 - **Home** - About text, `Copy Position`, `Fullbright` shortcut.
 - **Player** - `WalkSpeed`, `JumpPower` and `Gravity` sliders, plus waypoint save / teleport to last.
-- **Movement** - `Fly` (with a fly-speed slider), `Noclip`, `Float Platform`.
+- **Movement** - `Fly` (camera-relative WASD + Space/Shift for altitude, with a
+  fly-speed slider; velocity is smoothed so it glides), `Noclip`, `Float Platform`.
 - **Visual** - Player ESP (Highlight), `Fullbright`, `Remove Fog`, Field of View, Clock Time.
 - **World** - `Anti-Lag / Low Graphics`, `Rejoin`.
 - **Teleport** - `Teleport to Spawn`, `Copy Position`, `Rejoin Server`.
@@ -47,6 +48,13 @@ The menu is organised into tabs. What each one currently does:
 
 ## Notes
 
+- **UI:** the menu uses a sakura-pink theme with animated switch toggles,
+  slider thumbs with value labels, an animated active-tab indicator, tweened
+  hover/press feedback, open/close scale animation, and in-game notifications
+  rendered as slide-in toasts (newest on top, stacking, auto-dismiss; the
+  engine notification is the fallback if the toast UI cannot be created). The
+  default accent is now sakura pink - a saved config keeps whatever accent it
+  already stored (save format unchanged).
 - Effects are client-local unless the game deliberately exposes server behavior.
 - Server-authoritative values cannot be permanently changed from the client.
 - `Auto Click Detectors` / `Auto Touch Parts` fire every ClickDetector / TouchTransmitter in
@@ -92,6 +100,23 @@ The menu is organised into tabs. What each one currently does:
 - **Remote assets:** every download (loader, Dex / Reviz / ShatterVast payloads, background image)
   uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change that
   single value instead of editing each feature file.
+
+## What's new in 0.5.0
+
+- **Sakura UI polish** (src/ui): refined plum/sakura palette with UIGradient
+  depth, animated knob switches, slider thumbs + right-aligned value labels,
+  a moving active-tab indicator in the sidebar, TweenService hover/press
+  animations, a pop-in/out window animation, and toast notifications that
+  slide in, stack and auto-dismiss.
+- **Fly rework:** now uses a LinearVelocity constraint (BodyVelocity fallback)
+  with framerate-independent velocity smoothing for gliding starts/stops;
+  mover + attachment are destroyed on toggle off and respawn.
+- **Reliability fixes:** ESP highlights are removed when a player leaves;
+  Invisible / Block Hats / Platform Stand restores now also run when toggled
+  off without a live character (no stale snapshots across respawns); Tool
+  Reach's per-frame sweep is throttled; Tool Grabber no longer yields inside
+  its event handler (`task.defer`); per-part closure allocations removed from
+  the Auto Touch loop; services resolve through `cloneref` in a pcall.
 
 ## What's new in 0.4.6
 

@@ -23,14 +23,23 @@ end
 
 ModMenu.Features.Character.platformStand = function(enabled: boolean)
 	local h = hum()
-	if not h then return end
 	if enabled then
+		if not h then return end
 		ModMenu.State.originalPlatformStand[h] = h.PlatformStand
 		h.PlatformStand = true
 	else
-		local original = ModMenu.State.originalPlatformStand[h]
-		h.PlatformStand = if original ~= nil then original else false
-		ModMenu.State.originalPlatformStand[h] = nil
+		if h then
+			local original = ModMenu.State.originalPlatformStand[h]
+			h.PlatformStand = if original ~= nil then original else false
+			ModMenu.State.originalPlatformStand[h] = nil
+		end
+		-- Drop entries for humanoids that no longer exist (old characters) so
+		-- the table cannot grow across respawns.
+		for humanoid in ModMenu.State.originalPlatformStand do
+			if humanoid.Parent == nil then
+				ModMenu.State.originalPlatformStand[humanoid] = nil
+			end
+		end
 	end
 end
 
@@ -129,9 +138,9 @@ ModMenu.Features.Character.refreshLimbs = refreshLimbs
 
 ModMenu.Features.Character.invisible = function(enabled: boolean)
 	local c = char()
-	if not c then return end
-	local h = c:FindFirstChildOfClass("Humanoid")
+	local h = c and c:FindFirstChildOfClass("Humanoid")
 	if enabled then
+		if not c then return end
 		for _, part in c:GetDescendants() do
 			if part:IsA("BasePart") or part:IsA("Decal") then
 				if ModMenu.State.invisibleOriginal[part] == nil then
@@ -153,6 +162,9 @@ ModMenu.Features.Character.invisible = function(enabled: boolean)
 			h.HealthDisplayDistance = 0
 		end
 	else
+		-- Restore even without a live character: saved parts may still exist
+		-- (toggled off mid-respawn) and the table must be cleared either way,
+		-- otherwise stale snapshots accumulate across respawns.
 		for part, value in ModMenu.State.invisibleOriginal do
 			if part and part.Parent then
 				part.Transparency = value
@@ -169,8 +181,8 @@ end
 
 ModMenu.Features.Character.blockHats = function(enabled: boolean)
 	local c = char()
-	if not c then return end
 	if enabled then
+		if not c then return end
 		for _, accessory in c:GetChildren() do
 			if accessory:IsA("Accessory") or accessory:IsA("Hat") then
 				for _, descendant in accessory:GetDescendants() do
@@ -191,9 +203,12 @@ ModMenu.Features.Character.blockHats = function(enabled: boolean)
 			end
 		end
 	else
+		-- Run the restore even when the character is gone: detached meshes /
+		-- faded parts may still exist, and the tables must be cleared. pcall
+		-- guards re-parenting when the original accessory was destroyed.
 		for mesh, parent in ModMenu.State.blockedHatMeshes do
 			if mesh and parent then
-				mesh.Parent = parent
+				pcall(function() mesh.Parent = parent end)
 			end
 		end
 		table.clear(ModMenu.State.blockedHatMeshes)

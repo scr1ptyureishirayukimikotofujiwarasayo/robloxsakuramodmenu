@@ -3,8 +3,8 @@
 ModMenu.State = {
 	settings = {
 		openKey = Enum.KeyCode.RightShift,
-		accent = Color3.fromRGB(210, 50, 75),
-		menuSize = UDim2.fromOffset(460, 340),
+		accent = Color3.fromRGB(255, 143, 180),
+		menuSize = UDim2.fromOffset(500, 360),
 		-- Persistence policy:
 		--   autoSave        - write ModMenuConfig.json on every change (Save Now forces it regardless)
 		--   rememberToggles - restore saved feature toggles on load. OFF by default so a

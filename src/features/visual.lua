@@ -86,6 +86,10 @@ ModMenu.Features.Visual.esp = function(enabled: boolean)
 		end
 		return
 	end
+	local function removeHighlight(char: Model?)
+		local old = char and char:FindFirstChild("ModMenuESP")
+		if old then old:Destroy() end
+	end
 	local function applyTo(char: Model)
 		local existing = char:FindFirstChild("ModMenuESP")
 		if existing then return end
@@ -94,11 +98,18 @@ ModMenu.Features.Visual.esp = function(enabled: boolean)
 		hl.FillTransparency = 0.5
 		hl.OutlineTransparency = 0
 		hl.FillColor = ModMenu.Theme.accent()
+		hl.OutlineColor = Color3.new(1, 1, 1)
 		hl.Parent = char
 	end
 	for _, p in S.Players:GetPlayers() do
 		if p ~= S.Players.LocalPlayer and p.Character then applyTo(p.Character) end
 	end
+	-- Clean up when a player leaves: some games keep a character around after
+	-- its player disconnects, and the highlight would linger on it.
+	local removing = S.Players.PlayerRemoving:Connect(function(p)
+		removeHighlight(p.Character)
+	end)
+	table.insert(ModMenu.State.getConnections(id), removing)
 	-- The Heartbeat pass already adds/removes highlights for every player,
 	-- including respawns and joins, so no per-player CharacterAdded tracking is
 	-- needed (that would leak a connection for every player who left).
@@ -116,8 +127,7 @@ ModMenu.Features.Visual.esp = function(enabled: boolean)
 				if ModMenu.State.toggles["visual.esp"] then
 					applyTo(p.Character)
 				else
-					local old = p.Character:FindFirstChild("ModMenuESP")
-					if old then old:Destroy() end
+					removeHighlight(p.Character)
 				end
 			end
 		end

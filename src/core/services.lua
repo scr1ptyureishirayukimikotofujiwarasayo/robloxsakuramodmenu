@@ -1,29 +1,35 @@
 --!strict
 -- core/services.luau
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
-local StarterGui = game:GetService("StarterGui")
-local Lighting = game:GetService("Lighting")
-local TeleportService = game:GetService("TeleportService")
-local HttpService = game:GetService("HttpService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Workspace = game:GetService("Workspace")
-local SoundService = game:GetService("SoundService")
+-- Resolve each service through cloneref when the executor provides it (defuses
+-- sandbox-tampering detection on game services), wrapped in pcall so a broken
+-- cloneref implementation can never take the whole menu down at load.
+local function resolveService(name: string): Instance
+	local raw = game:GetService(name)
+	local ok, cloned = pcall(function()
+		if type(cloneref) == "function" then
+			return cloneref(raw)
+		end
+		return raw
+	end)
+	if ok and cloned then
+		return cloned
+	end
+	return raw
+end
 
 local cachedServices = {
-	Players = cloneref and cloneref(game:GetService("Players")) or game:GetService("Players"),
-	RunService = cloneref and cloneref(game:GetService("RunService")) or game:GetService("RunService"),
-	UserInputService = cloneref and cloneref(game:GetService("UserInputService")) or game:GetService("UserInputService"),
-	TweenService = cloneref and cloneref(game:GetService("TweenService")) or game:GetService("TweenService"),
-	StarterGui = cloneref and cloneref(game:GetService("StarterGui")) or game:GetService("StarterGui"),
-	Lighting = cloneref and cloneref(game:GetService("Lighting")) or game:GetService("Lighting"),
-	TeleportService = cloneref and cloneref(game:GetService("TeleportService")) or game:GetService("TeleportService"),
-	HttpService = cloneref and cloneref(game:GetService("HttpService")) or game:GetService("HttpService"),
-	ReplicatedStorage = cloneref and cloneref(game:GetService("ReplicatedStorage")) or game:GetService("ReplicatedStorage"),
-	Workspace = cloneref and cloneref(game:GetService("Workspace")) or game:GetService("Workspace"),
-	SoundService = cloneref and cloneref(game:GetService("SoundService")) or game:GetService("SoundService"),
+	Players = resolveService("Players"),
+	RunService = resolveService("RunService"),
+	UserInputService = resolveService("UserInputService"),
+	TweenService = resolveService("TweenService"),
+	StarterGui = resolveService("StarterGui"),
+	Lighting = resolveService("Lighting"),
+	TeleportService = resolveService("TeleportService"),
+	HttpService = resolveService("HttpService"),
+	ReplicatedStorage = resolveService("ReplicatedStorage"),
+	Workspace = resolveService("Workspace"),
+	SoundService = resolveService("SoundService"),
+	TextService = resolveService("TextService"),
 }
 
 ModMenu = ModMenu or {}
