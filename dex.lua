@@ -1214,7 +1214,28 @@ local function main()
 		end})
 
 		context:Register("SAVE_INST",{Name = "Save to File", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
-
+			local sList = selection.List
+			if #sList == 0 then return end
+			if not env.saveinstance then
+				print("DEX: saveinstance is not available on this executor; cannot Save to File")
+				return
+			end
+			for i = 1,#sList do
+				local obj = sList[i].Obj
+				local name = tostring(obj.Name)
+				-- Sanitise the file name; saveinstance writes to the executor
+				-- workspace folder. Try the two-arg form first, then single.
+				local fileName = name:gsub('[%p%c/\\]', "_")..".rbxmx"
+				local ok = pcall(function() return env.saveinstance(obj, fileName) end)
+				if not ok then
+					ok = pcall(function() return env.saveinstance(obj) end)
+				end
+				if ok then
+					print("DEX: saved "..name.." ("..i.."/"..#sList..")")
+				else
+					warn("DEX: failed to save "..name)
+				end
+			end
 		end})
 
 		context:Register("VIEW_CONNECTIONS",{Name = "View Connections", OnClick = function()
@@ -2281,6 +2302,17 @@ return search]==]
 		Explorer.InitDelCleaner()
 		selection.Changed:Connect(Explorer.UpdateSelectionVisuals)
 
+		-- Refresh button: re-scan the DataModel and redraw. The element existed
+		-- in the toolbar but was hidden with no handler wired up.
+		local refreshButton = toolBar:FindFirstChild("Refresh")
+		if refreshButton then
+			refreshButton.Visible = true
+			refreshButton.MouseButton1Click:Connect(function()
+				Explorer.ForceUpdate()
+			end)
+			Explorer.GuiElems.RefreshButton = refreshButton
+		end
+
 		-- Window events
 		window.GuiElems.Main:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 			if Explorer.Active then
@@ -2639,9 +2671,7 @@ local function main()
 	end)()
 
 	Lib.FastWait = function(s)
-		if not s then return signalWait(renderStepped) end
-		local start = tick()
-		while tick() - start < s do signalWait(renderStepped) end
+		return task.wait(s)
 	end
 
 	Lib.ButtonAnim = function(button,data)
@@ -3159,7 +3189,7 @@ local function main()
 						self:ScrollUp()
 						self.Scrolled:Fire()
 					end
-					wait()
+					task.wait()
 				end
 			end)
 			button1.InputEnded:Connect(function(input)
@@ -3184,7 +3214,7 @@ local function main()
 						self:ScrollDown()
 						self.Scrolled:Fire()
 					end
-					wait()
+					task.wait()
 				end
 			end)
 			button2.InputEnded:Connect(function(input)
@@ -3228,7 +3258,7 @@ local function main()
 							lastThumbPos = pos
 							self:ScrollTo(math.floor(0.5+pos/thumbFrameSize*(self.TotalSpace-self.VisibleSpace)))
 						end
-						wait()
+						task.wait()
 					end
 				end)
 			end)
@@ -3267,7 +3297,7 @@ local function main()
 					if tick() - thumbFrameTick >= 0.3 and checkMouseInGui(scrollThumbFrame) then
 						doTick()
 					end
-					wait()
+					task.wait()
 				end
 			end)
 
@@ -4192,7 +4222,7 @@ local function main()
 
 		funcs.ShowAndFocus = function(self,data)
 			static.ShowWindow(self,data)
-			service.RunService.RenderStepped:wait()
+			task.wait()
 			self:Focus()
 		end
 
@@ -6188,7 +6218,7 @@ local function main()
 					if anim then
 						self.OutlineColorTween = service.TweenService:Create(self.GuiElems.Outline, ti(4/15, Enum.EasingStyle.Circular, Enum.EasingDirection.Out), {BackgroundColor3 = self.Colors.Primary})
 						self.OutlineColorTween:Play()
-						delay(0.15, function()
+						task.delay(0.15, function()
 							if setStateTime ~= self.LastSetStateTime then return end
 							self:Paint()
 							TweenSize(self.GuiElems.Checkmark, ud2o(14, 20), "Out", "Bounce", 2/15, true)
@@ -6209,7 +6239,7 @@ local function main()
 					if anim then
 						self.OutlineColorTween = service.TweenService:Create(self.GuiElems.Outline, ti(4/15, Enum.EasingStyle.Circular, Enum.EasingDirection.In), {BackgroundColor3 = self.Colors.Secondary})
 						self.OutlineColorTween:Play()
-						delay(0.15, function()
+						task.delay(0.15, function()
 							if setStateTime ~= self.LastSetStateTime then return end
 							self:Paint()
 							TweenSize(self.GuiElems.Checkmark, ud2o(0, 20), "Out", "Quad", 1/15, true)
@@ -6668,7 +6698,7 @@ local function main()
 								startNum = startNum + 1
 								func(startNum)
 							end
-							wait(0.1)
+							task.wait(0.1)
 						end
 					end
 				end)
@@ -6704,7 +6734,7 @@ local function main()
 								startNum = startNum - 1
 								func(startNum)
 							end
-							wait(0.1)
+							task.wait(0.1)
 						end
 					end
 				end)
@@ -10238,7 +10268,7 @@ local service = setmetatable({},{__index = function(self,name)
 	self[name] = serv
 	return serv
 end})
-local plr = service.Players.LocalPlayer or service.Players.PlayerAdded:wait()
+local plr = service.Players.LocalPlayer or service.Players.PlayerAdded:Wait()
 
 local create = function(data)
 	local insts = {}
@@ -10385,7 +10415,7 @@ Main = (function()
 		for i,v in pairs(Main.ModuleList) do
 			local s,e = pcall(Main.LoadModule,v)
 			if not s then
-				Main.Error("FAILED LOADING " + v + " CAUSE " + e)
+				Main.Error("FAILED LOADING "..v.." CAUSE "..tostring(e))
 			end
 		end
 		
@@ -10504,13 +10534,22 @@ Main = (function()
 	Main.LoadSettings = function()
 		local s,data = pcall(env.readfile or error,"DexSettings.json")
 		if s and data and data ~= "" then
-			local s,decoded = service.HttpService:JSONDecode(data)
-			if s and decoded then
-				for i,v in next,decoded do
-					
+			local s,decoded = pcall(function() return service.HttpService:JSONDecode(data) end)
+			if s and type(decoded) == "table" then
+				-- Merge the saved values into Settings: the previous loader read
+				-- the file and then threw the contents away.
+				for set,val in pairs(decoded) do
+					if type(val) == "table" then
+						if type(Settings[set]) ~= "table" then Settings[set] = {} end
+						for k,v in pairs(val) do
+							Settings[set][k] = v
+						end
+					else
+						Settings[set] = val
+					end
 				end
 			else
-				-- TODO: Notification
+				Main.ResetSettings()
 			end
 		else
 			Main.ResetSettings()
@@ -10839,11 +10878,8 @@ Main = (function()
 		local tweenS = service.TweenService
 		
 		local renderStepped = service.RunService.RenderStepped
-		local signalWait = renderStepped.wait
 		local fastwait = function(s)
-			if not s then return signalWait(renderStepped) end
-			local start = tick()
-			while tick() - start < s do signalWait(renderStepped) end
+			return task.wait(s)
 		end
 		
 		statusText.Text = initStatus
@@ -11179,7 +11215,14 @@ Main = (function()
 		intro.SetProgress("Fetching Roblox Version",0.2)
 		if Main.Elevated then
 			local fileVer = Lib.ReadFile("dex/deps_version.dat")
-			Main.ClientVersion = Version()
+			-- Version() is an executor global on some environments only; fall
+			-- back to the setup endpoint so the deps cache check still works.
+			local okVer, ver = pcall(function() return Version() end)
+			if okVer and type(ver) == "string" and ver ~= "" then
+				Main.ClientVersion = ver
+			else
+				Main.ClientVersion = Main.RobloxVersion or "unknown"
+			end
 			if fileVer then
 				Main.DepsVersionData = string.split(fileVer,"\n")
 				if Main.LocalDepsUpToDate() then

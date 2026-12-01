@@ -164,6 +164,16 @@ Commands = {
     '[133] unbringmod -- Stops bringmod',
     '[134] unremoveinvis -- Restores parts hidden by removeinvis',
     '[135] unremovefog -- Restores fog after removefog',
+    '[136] rejoin -- Rejoins the same server',
+    '[137] serverhop -- Hops to a random other server in this game',
+    '[138] fov [num] -- Sets your field of view, no number resets to 70',
+    '[139] fullbright -- Full brightness, no shadows or fog',
+    '[140] unfullbright -- Restores lighting after fullbright',
+    '[141] esp / unesp -- Highlights other players (client sided)',
+    '[142] antiafk / unantiafk -- Stops you from being kicked while idle',
+    '[143] notify -- Toggles notifications on/off',
+    '[144] unload -- Unloads the admin (same as RevizAdminUnload)',
+    '[145] re -- Alternative to reset',
 }
 
 -- ============================================================
@@ -230,6 +240,7 @@ end
 local StarterGuiService = game:GetService("StarterGui")
 local TextChatService = game:GetService("TextChatService")
 local WorkspaceService = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
 
 -- Every container a Reviz ScreenGui may live in, best first. CoreGui is listed
 -- but assigning a ScreenGui straight to it throws on most executors, so every
@@ -261,7 +272,11 @@ local function parentGui(gui)
     return false
 end
 
+-- Notifications can be silenced with the ;notify command.
+notificationsEnabled = true
+
 local function safeSetCore(name, data)
+    if not notificationsEnabled and name == "SendNotification" then return end
     local ok, err = pcall(function()
         return StarterGuiService:SetCore(name, data)
     end)
@@ -350,16 +365,26 @@ local function loadAsset(assetId, label)
     return ok
 end
 
+local REVIZ_REPO_BASE = "https://raw.githubusercontent.com/scr1ptyureishirayukimikotofujiwarasayo/robloxsakuramodmenu/main/"
+
 local function loadDex()
     if loadAsset("rbxassetid://492005721", "Dex asset") then return true end
     if type(readfile) == "function" then
         for _, path in ipairs({ "Dex Explorer (Embedded).lua", "Dex Explorer.lua", "dex.lua" }) do
             local ok, data = pcall(readfile, path)
-            if ok and type(data) == "string" then
+            if ok and type(data) == "string" and #data > 1000 then
                 local chunk = loadstring(data)
                 if chunk and pcall(chunk) then return true end
             end
         end
+    end
+    -- Fetch the repo copy of dex.lua when there is no local file.
+    local okHttp, source = pcall(function()
+        return game:HttpGet(REVIZ_REPO_BASE .. "dex.lua", true)
+    end)
+    if okHttp and type(source) == "string" and #source > 1000 then
+        local chunk = loadstring(source)
+        if chunk and pcall(chunk) then return true end
     end
     safeSetCore("SendNotification", {
         Title = "Dex unavailable",
@@ -409,6 +434,17 @@ local function restoreFog()
     end
 end
 
+-- Fly key bindings are tracked so ;fly again or ;unfly releases the old set
+-- (previously every ;fly stacked another WASD handler that never disconnected).
+-- Declared before the unload hook so the hook can release them too.
+local revizFlyKeyConns = {}
+local function unbindRevizFlyKeys()
+    for _, conn in ipairs(revizFlyKeyConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(revizFlyKeyConns)
+end
+
 RevizEnv.RevizAdminUnload = function()
     revizAlive = false
     spamming = false
@@ -419,6 +455,35 @@ RevizEnv.RevizAdminUnload = function()
     bringmoding = false
     restoreInvisParts()
     restoreFog()
+    -- Restore lighting snapshot from ;fullbright.
+    local o = fullbrightOriginal
+    if o then
+        pcall(function()
+            local lighting = game:GetService("Lighting")
+            lighting.Brightness = o.brightness
+            lighting.Ambient = o.ambient
+            lighting.ClockTime = o.clock
+            lighting.FogEnd = o.fogEnd
+            lighting.FogStart = o.fogStart
+            lighting.GlobalShadows = o.shadows
+        end)
+        fullbrightOriginal = nil
+    end
+    -- Release fly keys and the ;invisible touch box.
+    pcall(unbindRevizFlyKeys)
+    if typeof(invisBoxCon) == "RBXScriptConnection" then pcall(function() invisBoxCon:Disconnect() end) end
+    if typeof(invisBox) == "Instance" and invisBox.Parent then pcall(function() invisBox:Destroy() end) end
+    -- Remove ESP highlights.
+    for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+        if p.Character then
+            local hl = p.Character:FindFirstChild("RevizESP")
+            if hl then pcall(function() hl:Destroy() end) end
+        end
+    end
+    if antiafkConn then
+        pcall(function() antiafkConn:Disconnect() end)
+        antiafkConn = nil
+    end
     for _, connection in ipairs(revizConnections) do
         pcall(function() connection:Disconnect() end)
     end
@@ -448,6 +513,18 @@ on(lplayer.CharacterAdded, function(character)
     staring = false
     banpl = false
 end)
+
+-- Reset loop flags when the tracked player leaves; otherwise the loops kept
+-- indexing a gone player every frame.
+on(game:GetService("Players").PlayerRemoving, function(plr)
+    if plr == spinplr then spin = false end
+    if plr == flwplr then followed = false end
+    if plr == trlplr then traill = false end
+    if plr == annplr then annoying = false end
+    if plr == hdwplr then hwalk = false end
+    if plr == stareplr then staring = false end
+    if plr == bplrr then banpl = false end
+end)
  
 function change()
     prefix = prefix
@@ -456,29 +533,59 @@ end
  
 function GetPlayer(String) -- Credit to Timeless/xFunnieuss
     local Found = {}
+    String = tostring(String or "")
+    if String == "" then return Found end
     local strl = String:lower()
+    local players = game:GetService("Players"):GetPlayers()
     if strl == "all" then
-        for i,v in pairs(game:GetService("Players"):GetPlayers()) do
+        for i,v in ipairs(players) do
             table.insert(Found,v)
         end
     elseif strl == "others" then
-        for i,v in pairs(game:GetService("Players"):GetPlayers()) do
-            if v.Name ~= lplayer.Name then
+        for i,v in ipairs(players) do
+            if v ~= lplayer then
                 table.insert(Found,v)
             end
         end  
     elseif strl == "me" then
-        for i,v in pairs(game:GetService("Players"):GetPlayers()) do
-            if v.Name == lplayer.Name then
-                table.insert(Found,v)
-            end
-        end  
+        table.insert(Found,lplayer)
     else
-        for i,v in pairs(game:GetService("Players"):GetPlayers()) do
-            if v.Name:lower():sub(1, #String) == String:lower() then
+        -- Exact username first, then exact display name, then username prefix,
+        -- then display-name prefix. Deduped so multi-stage fallbacks never
+        -- return the same player twice.
+        local matched = {}
+        for i,v in ipairs(players) do
+            if v.Name:lower() == strl then
+                matched[v] = true
                 table.insert(Found,v)
             end
-        end    
+        end
+        if #Found == 0 then
+            for i,v in ipairs(players) do
+                local dn = tostring(v.DisplayName):lower()
+                if dn == strl and not matched[v] then
+                    matched[v] = true
+                    table.insert(Found,v)
+                end
+            end
+        end
+        if #Found == 0 then
+            for i,v in ipairs(players) do
+                if v.Name:lower():sub(1, #strl) == strl then
+                    matched[v] = true
+                    table.insert(Found,v)
+                end
+            end
+        end
+        if #Found == 0 then
+            for i,v in ipairs(players) do
+                local dn = tostring(v.DisplayName):lower()
+                if dn:sub(1, #strl) == strl and not matched[v] then
+                    matched[v] = true
+                    table.insert(Found,v)
+                end
+            end
+        end
     end
     return Found    
 end
@@ -595,14 +702,17 @@ ScrollingFrame.BackgroundColor3 = Color3.new(0.160784, 0.160784, 0.203922)
 ScrollingFrame.BorderSizePixel = 0
 ScrollingFrame.Position = UDim2.new(0, 0, 0.0729999989, 0)
 ScrollingFrame.Size = UDim2.new(1.04999995, 0, 0.92900002, 0)
-ScrollingFrame.CanvasSize = UDim2.new(0, 0, 10, 0)
+	ScrollingFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+	ScrollingFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
 TextLabel.Parent = ScrollingFrame
 TextLabel.BackgroundColor3 = Color3.new(1, 1, 1)
 TextLabel.BackgroundTransparency = 1
-TextLabel.Size = UDim2.new(0.930000007, 0, 1, 0)
+	TextLabel.Size = UDim2.new(0.93, 0, 0, 0)
+	TextLabel.AutomaticSize = Enum.AutomaticSize.Y
 TextLabel.Font = Enum.Font.SourceSans
 TextLabel.TextSize = 18
-TextLabel.Text = "[-] cmdbar is shown when ; is pressed.,\n[1] kill [plr] -- You need a tool! Will kill the player, use rkill to kill you and player,\n[2] bring [plr] -- You need a tool! Will bring player to you,\n[3] spin [plr] -- You need a tool! Makes you and the player spin crazy,\n[4] unspin -- Use after using spin cmd and dying, so you stop loop teleporting,\n[5] attach [plr] -- You need a tool! Attaches you to player,\n[6] unattach [plr] -- Attempts to unattach you from a player,\n[7] follow [plr] -- Makes you follow behind the player,\n[8] unfollow,\n[9] freefall [plr] -- You need a tool! Teleports you and the player up into the air,\n[10] trail [plr] -- The opposite of follow, you stay infront of player,\n[11] untrail,\n[12] orbit [plr] -- Makes you orbit the player,\n[13] unorbit,\n[14] fling [plr] -- Makes you fling the player,\n[15] unfling,\n[16] fecheck -- Checks if the game is FE or not,\n[17] void [plr] -- Teleports player to the void,\n[18] noclip -- Gives you noclip to walk through walls,\n[19] clip -- Removes noclip,\n[20] speed [num]/ws [num] -- Changes how fast you walk 16 is default,\n[21] jumppower [num]/jp [num] -- Changes how high you jump 50 is default,\n[22] hipheight [num]/hh [num] -- Changes how high you float 0 is default,\n[23] default -- Changes your speed, jumppower and hipheight to default values,\n[24] annoy [plr] -- Loop teleports you to the player,\n[25] unannoy,\n[26] headwalk [plr] -- Loop teleports you to the player head,\n[27] unheadwalk,\n[28] nolimbs -- Removes your arms and legs,\n[29] god -- Gives you FE Godmode,\n[30] drophats -- Drops your accessories,\n[31] droptool -- Drops any tool you have equipped,\n[32] loopdhats -- Loop drops your accessories,\n[33] unloopdhats,\n[34] loopdtool -- Loop drops any tools you have equipped,\n[35] unloopdtool,\n[36] invisible -- Gives you invisibility CREDIT TO TIMELESS,\n[37] view [plr] -- Changes your camera to the player character,\n[38] unview,\n[39] goto [plr] -- Teleports you to player,\n[40] fly -- Allows you to fly,\n[41] unfly,\n[42] chat [msg] -- Makes you chat a message,\n[43] spam [msg] -- Spams a message,\n[44] unspam,\n[45] spamwait [num] -- Changes delay of chatting a message for the spam command in seconds default is 1 second,\n[46] pmspam [plr] -- Spams a player in private message,\n[47] unpmspam,\n[48] cfreeze [plr] -- Freezes a player on your client, they will only be frozen for you,\n[49] uncfreeze [plr],\n[50] unlockws -- Unlocks the workspace,\n[51] lockws -- Locks the workspace,\n[52] btools -- Gives you btools that will only show to you useful for deleting certain blocks only for you,\n[53] pstand -- Enables platform stand,\n[54] unpstand -- Disables platform stand,\n[55] blockhead -- Removes your head mesh,\n[56] sit,\n[57] bringobj [obj] -- Only shows on client, brings an object/part to you constantly, can be used to bring healing parts, weapons, money etc, type in exact name,\n[58] wsvis [num] -- Changes visibility of workspace parts, num should be between 0 and 1, only shows client sided,\n[59] hypertotal -- Loads in my FE GUI Hypertotal,\n[60] cmds -- Prints all commands,\n[61] rmeshhats/blockhats -- Removes the meshes of all your accessories aka block hats,\n[62] rmeshtool/blocktool -- Removes the mesh of the tool you have equipped aka block tool,\n[63] spinner -- Makes you spin,\n[64] nospinner,\n[65] reach [num] -- Gives you reach, mostly used for swords, say ;reachd for default and enter number after for custom,\n[66] noreach -- Removes reach, must have tool equipped,\n[67] rkill [plr] -- Kills you and the player, use kill to just kill the player without dying,\n[68] tp me [plr] -- Alternative to goto,\n[69] cbring [plr] -- Brings player infront of you, shows only on client, allows you to do damage to player,\n[70] uncbring,\n[71] swap [plr] -- You need a tool! Swaps players position with yours and your position with players,\n[72] givetool [plr] -- Gives the tool you have equipped to the player,\n[73] glitch [plr] -- Glitches you and the player, looks very cool,\n[74] unglitch -- Unglitches you,\n[75] grespawn -- Alternative to normal respawn and usually works best for when you want to reset with FE Godmode,\n[76] explorer -- Loads up DEX,\n[77] reset -- Resets your character.,\n[78] anim [id] -- Applies an animation on you, must be created by ROBLOX,\n[79] animgui -- Loads up Energize animations GUI,\n[80] savepos -- Saves your current position,\n[81] loadpos -- Teleports you to your saved position,\n[82] bang [plr] -- 18+,\n[83] unbang,\n[84] delcmdbar -- Removes the command bar completely,\n[85] bringmod [obj] -- Brings all the parts in a model, client only, comes from ;bringobj enter exact name of model,\n[86] shutdown -- Uses harkinians script to shutdown server,\n[87] respawn -- If grespawn doesnt work you can use respawn,\n[88] delobj [obj] -- Deletes a certain brick in workspace, client sided,\n[89] getplrs -- Prints all players in game,\n[90] deldecal -- Deletes all decals client sided,\n[91] opfinality -- Loads in my FE GUI Opfinality,\n[92] remotes -- Prints all remotes in the game in the console when added,\n[93] noremotes -- Stops printing remotes,\n[94] tpdefault -- Stops all loop teleports to a player,\n[95] stopsit -- Will not allow you to sit,\n[96] gosit -- Allows you to sit,\n[97] clicktp -- Enables click tp,\n[98] noclicktp -- Disables click tp,\n[99] toolson -- If any tools are dropped in the workspace you will automatically get them,\n[100] toolsoff -- Stops ;toolson,\n[101] version -- Gets the admin version, \n This list of commands is NOT showing everything, go to my thread in the pastebin link to see ALL commands."
+TextLabel.Text = table.concat(Commands, ",\n")
+	-- note below the list so the window stays current as commands are added
 TextLabel.TextColor3 = Color3.new(1, 1, 1)
 TextLabel.TextSize = 15
 TextLabel.TextWrapped = true
@@ -625,23 +735,51 @@ on(closegui.MouseButton1Click, function()
 end)
  
 onGuarded(game:GetService('RunService').Stepped, function()
+    local lchar = lplayer.Character
+    local lroot = lchar and lchar:FindFirstChild("HumanoidRootPart")
+    if not lroot then return end
+    local function targetRoot(plrObj)
+        local t = typeof(plrObj) == "Instance" and plrObj.Character
+        local troot = t and t:FindFirstChild("HumanoidRootPart")
+        return troot
+    end
     if spin then
-        lplayer.Character.HumanoidRootPart.CFrame = game:GetService("Players")[spinplr.Name].Character.HumanoidRootPart.CFrame
+        local troot = targetRoot(spinplr)
+        if troot then
+            lroot.CFrame = troot.CFrame
+        end
     end
     if followed then
-        lplayer.Character.HumanoidRootPart.CFrame = game:GetService("Players")[flwplr.Name].Character.HumanoidRootPart.CFrame + game:GetService("Players")[flwplr.Name].Character.HumanoidRootPart.CFrame.LookVector * -5
+        local troot = targetRoot(flwplr)
+        if troot then
+            lroot.CFrame = troot.CFrame + troot.CFrame.LookVector * -5
+        end
     end
     if traill then
-        lplayer.Character.HumanoidRootPart.CFrame = game:GetService("Players")[trlplr.Name].Character.HumanoidRootPart.CFrame + game:GetService("Players")[trlplr.Name].Character.HumanoidRootPart.CFrame.LookVector * 5
+        local troot = targetRoot(trlplr)
+        if troot then
+            lroot.CFrame = troot.CFrame + troot.CFrame.LookVector * 5
+        end
     end
     if annoying then
-        lplayer.Character.HumanoidRootPart.CFrame = game:GetService("Players")[annplr.Name].Character.HumanoidRootPart.CFrame
+        local troot = targetRoot(annplr)
+        if troot then
+            lroot.CFrame = troot.CFrame
+        end
     end
     if hwalk then
-        lplayer.Character.HumanoidRootPart.CFrame = game:GetService("Players")[hdwplr.Name].Character.HumanoidRootPart.CFrame + Vector3.new(0, 4, 0)
+        local troot = targetRoot(hdwplr)
+        if troot then
+            lroot.CFrame = troot.CFrame + Vector3.new(0, 4, 0)
+        end
     end
     if staring then
-        lplayer.Character.HumanoidRootPart.CFrame = CFrame.new(limb(lplayer.Character, "Torso").Position, game:GetService("Players")[stareplr.Name].Character.Torso.Position)
+        local ltorso = limb(lchar, "Torso")
+        local tchar = typeof(stareplr) == "Instance" and stareplr.Character
+        local ttorso = tchar and limb(tchar, "Torso")
+        if ltorso and ttorso then
+            lroot.CFrame = CFrame.new(ltorso.Position, ttorso.Position)
+        end
     end
 end)
 onGuarded(game:GetService('RunService').Stepped, function()
@@ -691,7 +829,13 @@ onGuarded(game:GetService('RunService').Stepped, function()
 end)
 onGuarded(game:GetService('RunService').Stepped, function()
     if banpl then
-        lplayer.Character.HumanoidRootPart.CFrame = game:GetService("Players")[bplrr].Character.HumanoidRootPart.CFrame
+        local lchar = lplayer.Character
+        local lroot = lchar and lchar:FindFirstChild("HumanoidRootPart")
+        local tchar = typeof(bplrr) == "Instance" and bplrr.Character
+        local troot = tchar and tchar:FindFirstChild("HumanoidRootPart")
+        if lroot and troot then
+            lroot.CFrame = troot.CFrame
+        end
     end
 end)
 onGuarded(game:GetService('RunService').Stepped, function()
@@ -702,30 +846,68 @@ end)
  
 plr = lplayer
 mouse = plr:GetMouse()
-on(mouse.KeyDown, function(key)
-    if key == "e" then
-        local character = lplayer.Character
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-        if mouse.Target and root then
-            if clickgoto then
-                root.CFrame = CFrame.new(mouse.Hit.x, mouse.Hit.y + 5, mouse.Hit.z)
-            elseif clickdel then
-                mouse.Target:Destroy()
+-- Click TP / click delete: UserInputService instead of the deprecated
+-- mouse.KeyDown, with the gameProcessed filter so clicks on other GUIs are
+-- ignored. The Mouse object is still used for the world target.
+on(UserInputService.InputBegan, function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode ~= Enum.KeyCode.E then return end
+    local character = lplayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if mouse.Target and root then
+        if clickgoto then
+            root.CFrame = CFrame.new(mouse.Hit.x, mouse.Hit.y + 5, mouse.Hit.z)
+        elseif clickdel then
+            mouse.Target:Destroy()
+        end
+    end
+end)
+
+on(game:GetService("Workspace").ChildAdded, function(part)
+    if gettingtools then
+        if part:IsA("Tool") and part:FindFirstChild("Handle") then
+            local root = lplayer.Character and lplayer.Character:FindFirstChild("HumanoidRootPart")
+            if root then
+                part.Handle.CFrame = root.CFrame
             end
         end
     end
 end)
  
-on(game:GetService("Workspace").ChildAdded, function(part)
-    if gettingtools then
-        if part:IsA("Tool") then
-            part.Handle.CFrame = lplayer.Character.HumanoidRootPart.CFrame
-        end
-    end
-end)
- 
 -- ===== command dispatcher (shared by chat and the command bar) =====
+
+-- Optional aliases: old/short names map onto canonical commands.
+local COMMAND_ALIASES = {
+    re = "reset",
+    ws = "speed",
+    jp = "jumppower",
+    hh = "hipheight",
+    help = "cmds",
+}
+
+-- Normalise one command line: force the prefix, lowercase only the command
+-- word (arguments keep their case), apply aliases. Messages without the
+-- prefix pass through untouched, so plain chat never triggers a command.
+local function normalizeCommand(raw)
+    if type(raw) ~= "string" or raw == "" then return raw end
+    if string.sub(raw, 1, #prefix) ~= prefix then
+        return raw
+    end
+    local body = string.sub(raw, #prefix + 1)
+    body = string.gsub(body, "^%s+", "")
+    local word, rest = string.match(body, "^(%S+)(.*)$")
+    if not word then return raw end
+    word = string.lower(word)
+    if word == "resetprefix" then
+        -- The recovery prefix reset is honoured no matter what prefix is set.
+        return ";resetprefix"
+    end
+    word = COMMAND_ALIASES[word] or word
+    return prefix .. word .. (rest or "")
+end
+
 local function Execute(msg)
+    msg = normalizeCommand(msg)
     if string.sub(msg, 1, 6) == (prefix.."kill ") then
         if string.sub(msg, 7) == "me" then
             lplayer.Character.HumanoidRootPart.CFrame = CFrame.new(100000,0,100000)
@@ -943,7 +1125,9 @@ local function Execute(msg)
         end
     end
     if string.sub(msg, 1, 8) == (prefix.."unorbit") then
-        lplayer.Character.HumanoidRootPart.Orbit:Destroy()
+        local root = lplayer.Character and lplayer.Character:FindFirstChild("HumanoidRootPart")
+        local o = root and root:FindFirstChild("Orbit")
+        if o then o:Destroy() end
         noclip = false
     end
     if string.sub(msg, 1, 7) == (prefix.."fling ") then
@@ -967,10 +1151,16 @@ local function Execute(msg)
     end
     if string.sub(msg, 1, 8) == (prefix.."unfling") then
         noclip = false
-        lplayer.Character.HumanoidRootPart.Fling:Destroy()
-        game:GetService("Workspace").CurrentCamera.CameraSubject = lplayer.Character.Head
+        local root = lplayer.Character and lplayer.Character:FindFirstChild("HumanoidRootPart")
+        local f = root and root:FindFirstChild("Fling")
+        if f then f:Destroy() end
+        local head = lplayer.Character and lplayer.Character:FindFirstChild("Head")
+        if head then
+            game:GetService("Workspace").CurrentCamera.CameraSubject = head
+        end
         task.wait(0.4)
-        lplayer.Character.HumanoidRootPart.Fling:Destroy()
+        local f2 = root and root:FindFirstChild("Fling")
+        if f2 then f2:Destroy() end
     end
     if string.sub(msg, 1, 8) == (prefix.."fecheck") then
         if true then
@@ -1135,36 +1325,47 @@ local function Execute(msg)
         })
     end
     if string.sub(msg, 1, 10) == (prefix.."invisible") then -- Credit to Timeless
-        Local = game:GetService('Players').LocalPlayer
-        Char  = Local.Character
-        touched,tpdback = false, false
-        box = Instance.new('Part',workspace)
-        box.Anchored = true
-        box.CanCollide = true
-        box.Size = Vector3.new(10,1,10)
-        box.Position = Vector3.new(0,10000,0)
-        box.Touched:Connect(function(part)
-            if (part.Parent.Name == Local.Name) then
+        local Local = lplayer
+        local Char = Local.Character
+        if not Char then
+            local okChar, newChar = pcall(function() return Local.CharacterAdded:Wait() end)
+            if okChar and newChar then Char = newChar end
+        end
+        if not Char or not Char:FindFirstChild("HumanoidRootPart") then
+            safeSetCore("SendNotification", {
+            Title = "Invisibility";
+            Text = "No character yet - try again after respawning.";
+            })
+            return
+        end
+        touched = false
+        -- Clean up any box left by a previous ;invisible run.
+        if typeof(invisBox) == "Instance" and invisBox.Parent then invisBox:Destroy() end
+        if typeof(invisBoxCon) == "RBXScriptConnection" then pcall(function() invisBoxCon:Disconnect() end) end
+        local loc = Char.HumanoidRootPart.Position
+        invisBox = Instance.new('Part',workspace)
+        invisBox.Anchored = true
+        invisBox.CanCollide = true
+        invisBox.Size = Vector3.new(10,1,10)
+        invisBox.Position = Vector3.new(0,10000,0)
+        invisBoxCon = invisBox.Touched:Connect(function(part)
+            if (part.Parent and part.Parent.Name == Local.Name) then
                 if touched == false then
                     touched = true
-                    function apply()
-                        if true then
-                            no = Char.HumanoidRootPart:Clone()
-                            task.wait(.25)
-                            Char.HumanoidRootPart:Destroy()
-                            no.Parent = Char
-                            Char:MoveTo(loc)
-                            touched = false
-                        end end
-                    if Char then
-                        apply()
+                    task.wait(0.25)
+                    local cur = Local.Character
+                    local curRoot = cur and cur:FindFirstChild("HumanoidRootPart")
+                    if cur and curRoot then
+                        local no = curRoot:Clone()
+                        curRoot:Destroy()
+                        no.Parent = cur
+                        cur:MoveTo(loc)
                     end
+                    touched = false
                 end
             end
         end)
-        repeat task.wait() until Char
-        loc = Char.HumanoidRootPart.Position
-        Char:MoveTo(box.Position + Vector3.new(0,.5,0))
+        Char:MoveTo(invisBox.Position + Vector3.new(0,.5,0))
         safeSetCore("SendNotification", {
         Title = "Invisibility enabled!";
         Text = "Reset or use ;respawn to remove.";
@@ -1193,13 +1394,13 @@ local function Execute(msg)
     end
     if string.sub(msg, 1, 4) == (prefix.."fly") then
     repeat task.wait() until lplayer and lplayer.Character and lplayer.Character:FindFirstChild('HumanoidRootPart') and lplayer.Character:FindFirstChild('Humanoid')
-    repeat task.wait() until mouse
-   
+    
     local T = lplayer.Character.HumanoidRootPart
     local CONTROL = {F = 0, B = 0, L = 0, R = 0}
     local lCONTROL = {F = 0, B = 0, L = 0, R = 0}
     local SPEED = speedget
-   
+    unbindRevizFlyKeys()
+    
     local function fly()
         flying = true
         local BG = Instance.new('BodyGyro', T)
@@ -1211,57 +1412,71 @@ local function Execute(msg)
         BV.MaxForce = Vector3.new(9e9, 9e9, 9e9)
         task.spawn(function()
         repeat task.wait()
-        lplayer.Character.Humanoid.PlatformStand = true
+        if not BV.Parent then flying = false end -- character respawned
+        local flyChar = lplayer.Character
+        local flyHum = flyChar and flyChar:FindFirstChildOfClass("Humanoid")
+        local flyCam = workspace.CurrentCamera
+        if not flyHum or not flyCam or not BV.Parent then continue end
+        flyHum.PlatformStand = true
         if CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0 then
         SPEED = 50
         elseif not (CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0) and SPEED ~= 0 then
         SPEED = 0
         end
         if (CONTROL.L + CONTROL.R) ~= 0 or (CONTROL.F + CONTROL.B) ~= 0 then
-        BV.Velocity = ((workspace.CurrentCamera.CFrame.LookVector * (CONTROL.F + CONTROL.B)) + ((workspace.CurrentCamera.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B) * 0.2, 0).p) - workspace.CurrentCamera.CFrame.p)) * SPEED
+        BV.Velocity = ((flyCam.CFrame.LookVector * (CONTROL.F + CONTROL.B)) + ((flyCam.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B) * 0.2, 0).p) - flyCam.CFrame.p)) * SPEED
         lCONTROL = {F = CONTROL.F, B = CONTROL.B, L = CONTROL.L, R = CONTROL.R}
         elseif (CONTROL.L + CONTROL.R) == 0 and (CONTROL.F + CONTROL.B) == 0 and SPEED ~= 0 then
-        BV.Velocity = ((workspace.CurrentCamera.CFrame.LookVector * (lCONTROL.F + lCONTROL.B)) + ((workspace.CurrentCamera.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B) * 0.2, 0).p) - workspace.CurrentCamera.CFrame.p)) * SPEED
+        BV.Velocity = ((flyCam.CFrame.LookVector * (lCONTROL.F + lCONTROL.B)) + ((flyCam.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B) * 0.2, 0).p) - flyCam.CFrame.p)) * SPEED
         else
         BV.Velocity = Vector3.new(0, 0.1, 0)
         end
-        BG.CFrame = workspace.CurrentCamera.CFrame
+        BG.CFrame = flyCam.CFrame
                 until not flying
                 CONTROL = {F = 0, B = 0, L = 0, R = 0}
                 lCONTROL = {F = 0, B = 0, L = 0, R = 0}
                 SPEED = 0
                 BG:Destroy()
                 BV:Destroy()
-                lplayer.Character.Humanoid.PlatformStand = false
+                local endChar = lplayer.Character
+                local endHum = endChar and endChar:FindFirstChildOfClass("Humanoid")
+                if endHum then endHum.PlatformStand = false end
             end)
         end
-    mouse.KeyDown:Connect(function(KEY)
-        if KEY:lower() == 'w' then
+    -- WASD via UserInputService (deprecated Mouse.KeyDown replaced); keys are
+    -- tracked so ;fly again or ;unfly releases the previous set.
+    table.insert(revizFlyKeyConns, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        local key = input.KeyCode
+        if key == Enum.KeyCode.W then
             CONTROL.F = speedfly
-        elseif KEY:lower() == 's' then
+        elseif key == Enum.KeyCode.S then
             CONTROL.B = -speedfly
-        elseif KEY:lower() == 'a' then
+        elseif key == Enum.KeyCode.A then
             CONTROL.L = -speedfly
-        elseif KEY:lower() == 'd' then
+        elseif key == Enum.KeyCode.D then
             CONTROL.R = speedfly
         end
-    end)
-    mouse.KeyUp:Connect(function(KEY)
-        if KEY:lower() == 'w' then
+    end))
+    table.insert(revizFlyKeyConns, UserInputService.InputEnded:Connect(function(input)
+        local key = input.KeyCode
+        if key == Enum.KeyCode.W then
             CONTROL.F = 0
-        elseif KEY:lower() == 's' then
+        elseif key == Enum.KeyCode.S then
             CONTROL.B = 0
-        elseif KEY:lower() == 'a' then
+        elseif key == Enum.KeyCode.A then
             CONTROL.L = 0
-        elseif KEY:lower() == 'd' then
+        elseif key == Enum.KeyCode.D then
             CONTROL.R = 0
         end
-    end)
+    end))
     fly()
     end
     if string.sub(msg, 1, 6) == (prefix.."unfly") then
         flying = false
-        lplayer.Character.Humanoid.PlatformStand = false
+        unbindRevizFlyKeys()
+        local hum = lplayer.Character and lplayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum.PlatformStand = false end
     end
     if string.sub(msg, 1, 6) == (prefix.."chat ") then
         sendChat((string.sub(msg, 7)))
@@ -1430,7 +1645,9 @@ local function Execute(msg)
         })
     end
     if string.sub(msg, 1, 10) == (prefix.."nospinner") then
-        lplayer.Character.HumanoidRootPart.Spinner:Destroy()
+        local root = lplayer.Character and lplayer.Character:FindFirstChild("HumanoidRootPart")
+        local p = root and root:FindFirstChild("Spinner")
+        if p then p:Destroy() end
     end
     if string.sub(msg, 1, 7) == (prefix.."reachd") then
         for i,v in pairs(game:GetService'Players'.LocalPlayer.Character:GetChildren())do
@@ -1596,14 +1813,19 @@ local function Execute(msg)
         end
     end
     if string.sub(msg, 1, 9) == (prefix.."unglitch") then
-        lplayer.Character.HumanoidRootPart.Glitch:Destroy()
-        lplayer.Character.HumanoidRootPart.CFrame = CFrame.new(10000,0,10000)
-        b = Instance.new("BodyForce")
-        b.Parent = lplayer.Character.HumanoidRootPart
-        b.Name = "unGlitch"
-        b.Force = Vector3.new(0,-5000000,0)
-        task.wait(2)
-        lplayer.Character.HumanoidRootPart.unGlitch:Destroy()
+        local root = lplayer.Character and lplayer.Character:FindFirstChild("HumanoidRootPart")
+        if root then
+            local g = root:FindFirstChild("Glitch")
+            if g then g:Destroy() end
+            root.CFrame = CFrame.new(10000,0,10000)
+            b = Instance.new("BodyForce")
+            b.Parent = root
+            b.Name = "unGlitch"
+            b.Force = Vector3.new(0,-5000000,0)
+            task.wait(2)
+            local ug = root:FindFirstChild("unGlitch")
+            if ug then ug:Destroy() end
+        end
     end
     if string.sub(msg, 1, 9) == (prefix.."grespawn") then
         lplayer.Character.Humanoid.Health = 0
@@ -1639,7 +1861,15 @@ local function Execute(msg)
         })
     end
     if string.sub(msg, 1, 8) == (prefix.."loadpos") then
-        lplayer.Character.HumanoidRootPart.CFrame = saved
+        if typeof(saved) == "CFrame" then
+            local root = lplayer.Character and lplayer.Character:FindFirstChild("HumanoidRootPart")
+            if root then root.CFrame = saved end
+        else
+            safeSetCore("SendNotification", {
+            Title = "Load Position";
+            Text = "No saved position. Use ;savepos first.";
+            })
+        end
     end
     if string.sub(msg, 1, 6) == (prefix.."bang ") then
         for i,v in pairs(GetPlayer(string.sub(msg, 7))) do
@@ -1676,20 +1906,12 @@ local function Execute(msg)
         lplayer.Character = mod
     end
     if string.sub(msg, 1, 9) == (prefix.."shutdown") then
-        game:GetService'RunService'.Stepped:Connect(function()
-        pcall(function()
-            for i,v in pairs(game:GetService'Players':GetPlayers()) do
-                if v.Character ~= nil and v.Character:FindFirstChild'Head' then
-                    for _,x in pairs(v.Character.Head:GetChildren()) do
-                        if x:IsA'Sound' then x.Playing = true x.CharacterSoundEvent:FireServer(true, true) end
-                    end
-                end
-            end
-        end)
-        end)
+        -- The CharacterSoundEvent this used to fire was removed from the
+        -- engine, and the old version left a permanent Stepped listener that
+        -- errored every frame. Report instead of leaking the connection.
         safeSetCore("SendNotification", {
-        Title = "Attempting Shutdown";
-        Text = "Shutdown Attempt has begun.";
+        Title = "Shutdown";
+        Text = "Server shutdown no longer works - CharacterSoundEvent was removed by Roblox.";
         })
     end
     if string.sub(msg, 1, 8) == (prefix.."delobj ") then
@@ -2028,7 +2250,7 @@ local function Execute(msg)
         })
     end
     if string.sub(msg, 1, 10) == (prefix.."flyspeed ") then
-        speedfly = string.sub(msg, 11)
+        speedfly = tonumber(string.sub(msg, 11)) or 1
         task.wait()
         change()
     end
@@ -2086,9 +2308,213 @@ local function Execute(msg)
     if string.sub(msg, 1, 8) == (prefix.."unstate") then
         changingstate = false
     end
+    -- ===== newer client-sided commands =====
+    if string.sub(msg, 1, #prefix + 6) == (prefix.."rejoin") then
+        safeSetCore("SendNotification", {
+        Title = "Rejoin";
+        Text = "Rejoining the server...";
+        })
+        pcall(function()
+            if type(queue_on_teleport) == "function" then
+                pcall(queue_on_teleport, 'loadstring(game:HttpGet("'..REVIZ_REPO_BASE..'reviz.lua"))()')
+            end
+            local tpService = game:GetService("TeleportService")
+            if game.JobId ~= "" then
+                tpService:TeleportToPlaceInstance(game.PlaceId, game.JobId, lplayer)
+            else
+                tpService:Teleport(game.PlaceId, lplayer)
+            end
+        end)
+    end
+    if string.sub(msg, 1, #prefix + 9) == (prefix.."serverhop") then
+        local requestFn = http_request or request or (syn and syn.request)
+        if not requestFn then
+            safeSetCore("SendNotification", {
+            Title = "Serverhop";
+            Text = "This executor has no http request function.";
+            })
+        else
+            task.spawn(function()
+                local ok, resp = pcall(requestFn, {
+                    Url = "https://games.roblox.com/v1/games/"..game.PlaceId.."/servers/Public?sortOrder=Asc&limit=100",
+                    Method = "GET",
+                })
+                local body = nil
+                if ok and resp then
+                    body = if type(resp) == "table" then (resp.Body or resp.body) else nil
+                end
+                if type(body) ~= "string" then
+                    safeSetCore("SendNotification", {
+                    Title = "Serverhop";
+                    Text = "Could not fetch the server list.";
+                    })
+                    return
+                end
+                local okDecode, decoded = pcall(function()
+                    return game:GetService("HttpService"):JSONDecode(body)
+                end)
+                local servers = okDecode and decoded and decoded.data
+                if type(servers) ~= "table" then
+                    safeSetCore("SendNotification", {
+                    Title = "Serverhop";
+                    Text = "Could not parse the server list.";
+                    })
+                    return
+                end
+                local candidates = {}
+                for _, s in ipairs(servers) do
+                    if s.id and s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers then
+                        table.insert(candidates, s.id)
+                    end
+                end
+                if #candidates == 0 then
+                    safeSetCore("SendNotification", {
+                    Title = "Serverhop";
+                    Text = "No other servers with room were found.";
+                    })
+                    return
+                end
+                local target = candidates[math.random(1, #candidates)]
+                pcall(function()
+                    if type(queue_on_teleport) == "function" then
+                        pcall(queue_on_teleport, 'loadstring(game:HttpGet("'..REVIZ_REPO_BASE..'reviz.lua"))()')
+                    end
+                    game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, target, lplayer)
+                end)
+            end)
+        end
+    end
+    if string.sub(msg, 1, #prefix + 3) == (prefix.."fov") then
+        local cam = game:GetService("Workspace").CurrentCamera
+        local arg = string.sub(msg, #prefix + 4)
+        local n = tonumber(arg and string.match(arg, "^%s*(%S+)") or nil)
+        if cam then
+            cam.FieldOfView = if n then math.clamp(n, 1, 120) else 70
+        end
+    end
+    if string.sub(msg, 1, #prefix + 10) == (prefix.."fullbright") then
+        local lighting = game:GetService("Lighting")
+        if fogOriginal == nil and fullbrightOriginal == nil then
+            fullbrightOriginal = {
+                brightness = lighting.Brightness,
+                ambient = lighting.Ambient,
+                clock = lighting.ClockTime,
+                fogEnd = lighting.FogEnd,
+                fogStart = lighting.FogStart,
+                shadows = lighting.GlobalShadows,
+            }
+        end
+        lighting.Brightness = 1
+        lighting.Ambient = Color3.new(1, 1, 1)
+        lighting.ClockTime = 14
+        lighting.FogEnd = 1e10
+        lighting.FogStart = 0
+        lighting.GlobalShadows = false
+        safeSetCore("SendNotification", {
+        Title = "Fullbright";
+        Text = "Enabled. Type ;unfullbright to restore.";
+        })
+    end
+    if string.sub(msg, 1, #prefix + 12) == (prefix.."unfullbright") then
+        local o = fullbrightOriginal
+        if o then
+            pcall(function()
+                local lighting = game:GetService("Lighting")
+                lighting.Brightness = o.brightness
+                lighting.Ambient = o.ambient
+                lighting.ClockTime = o.clock
+                lighting.FogEnd = o.fogEnd
+                lighting.FogStart = o.fogStart
+                lighting.GlobalShadows = o.shadows
+            end)
+            fullbrightOriginal = nil
+        end
+        safeSetCore("SendNotification", {
+        Title = "Fullbright";
+        Text = "Lighting restored.";
+        })
+    end
+    if string.sub(msg, 1, #prefix + 3) == (prefix.."esp") and string.sub(msg, #prefix + 4, #prefix + 4) ~= " " then
+        for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+            if p ~= lplayer and p.Character and not p.Character:FindFirstChild("RevizESP") then
+                local hl = Instance.new("Highlight")
+                hl.Name = "RevizESP"
+                hl.FillTransparency = 0.5
+                hl.OutlineTransparency = 0
+                hl.FillColor = Color3.fromRGB(255, 105, 150)
+                hl.OutlineColor = Color3.new(1, 1, 1)
+                hl.Parent = p.Character
+            end
+        end
+        safeSetCore("SendNotification", {
+        Title = "ESP";
+        Text = "Player highlights enabled (client sided). ;unesp to remove.";
+        })
+    end
+    if string.sub(msg, 1, #prefix + 5) == (prefix.."unesp") then
+        for _, p in ipairs(game:GetService("Players"):GetPlayers()) do
+            if p.Character then
+                local hl = p.Character:FindFirstChild("RevizESP")
+                if hl then hl:Destroy() end
+            end
+        end
+    end
+    if string.sub(msg, 1, #prefix + 7) == (prefix.."antiafk") then
+        if antiafkConn then
+            safeSetCore("SendNotification", {
+            Title = "Anti-AFK";
+            Text = "Already enabled. ;unantiafk to disable.";
+            })
+        else
+            local okVu, vu = pcall(game.GetService, game, "VirtualUser")
+            if okVu and vu then
+                antiafkConn = on(lplayer.Idled, function()
+                    pcall(function()
+                        vu:CaptureController()
+                        vu:ClickButton2(Vector2.new())
+                    end)
+                end)
+                safeSetCore("SendNotification", {
+                Title = "Anti-AFK";
+                Text = "Enabled. ;unantiafk to disable.";
+                })
+            else
+                safeSetCore("SendNotification", {
+                Title = "Anti-AFK";
+                Text = "VirtualUser is unavailable on this executor.";
+                })
+            end
+        end
+    end
+    if string.sub(msg, 1, #prefix + 9) == (prefix.."unantiafk") then
+        if antiafkConn then
+            pcall(function() antiafkConn:Disconnect() end)
+            antiafkConn = nil
+            safeSetCore("SendNotification", {
+            Title = "Anti-AFK";
+            Text = "Disabled.";
+            })
+        end
+    end
+    if string.sub(msg, 1, #prefix + 6) == (prefix.."notify") then
+        notificationsEnabled = not notificationsEnabled
+        print("[reviz] notifications " .. (notificationsEnabled and "enabled" or "disabled"))
+    end
+    if string.sub(msg, 1, #prefix + 6) == (prefix.."unload") then
+        local hook = RevizEnv.RevizAdminUnload
+        if type(hook) == "function" then
+            pcall(hook)
+        end
+        print("[reviz] unloaded")
+    end
 end
 
-on(lplayer.Chatted, Execute)
+on(lplayer.Chatted, function(chat)
+    local ok, err = pcall(Execute, chat)
+    if not ok then
+        warn("[reviz] command error: " .. tostring(err))
+    end
+end)
 
 local function tp()
     for i, player in ipairs(game:GetService("Players"):GetPlayers()) do
@@ -2177,8 +2603,33 @@ task.spawn(function()
     end
 end)
 
-on(mouse.KeyDown, function(Key)
-    if Key == prefix and CMDBAR.Parent then
+-- Map a single-character prefix to a KeyCode so the focus hotkey can use
+-- UserInputService instead of the deprecated mouse.KeyDown.
+local PREFIX_KEY_NAMES = {
+    [";"] = "Semicolon", ["."] = "Period", [","] = "Comma", ["/"] = "Slash",
+    ["\\"] = "BackSlash", ["-"] = "Minus", ["="] = "Equals", ["["] = "LeftBracket",
+    ["]"] = "RightBracket", ["'"] = "Quote", ["`"] = "Backquote",
+    ["1"] = "One", ["2"] = "Two", ["3"] = "Three", ["4"] = "Four", ["5"] = "Five",
+    ["6"] = "Six", ["7"] = "Seven", ["8"] = "Eight", ["9"] = "Nine", ["0"] = "Zero",
+}
+local function prefixKeyCode()
+    local p = tostring(prefix)
+    if #p ~= 1 then return nil end
+    local lower = string.lower(p)
+    if PREFIX_KEY_NAMES[p] then
+        return Enum.KeyCode[PREFIX_KEY_NAMES[p]]
+    end
+    local byte = string.byte(lower)
+    if byte >= string.byte("a") and byte <= string.byte("z") then
+        return Enum.KeyCode[string.upper(p)]
+    end
+    return nil
+end
+
+on(UserInputService.InputBegan, function(input, gameProcessed)
+    if not revizAlive or gameProcessed then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if CMDBAR.Parent and input.KeyCode == prefixKeyCode() then
         CMDBAR:CaptureFocus()
     end
 end)
@@ -2189,7 +2640,10 @@ CMDBAR.FocusLost:Connect(function(enterPressed)
         if string.sub(entry, 1, #prefix) ~= prefix then
             entry = prefix .. entry
         end
-        Execute(entry)
+        local ok, err = pcall(Execute, entry)
+        if not ok then
+            warn("[reviz] command error: " .. tostring(err))
+        end
         CMDBAR.Text = ""
     end
 end)

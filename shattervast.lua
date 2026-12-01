@@ -28,6 +28,57 @@ Mouse = LP:GetMouse()
 local stopped = false
 local run
 
+-- Connection tracking: every long-lived listener registers here so the unload
+-- hook can disconnect them (previously loops/hotkeys kept running after unload
+-- and stacked a second set on every re-execution).
+local shatterConnections = {}
+local function on(signal, handler)
+	local conn = signal:Connect(handler)
+	table.insert(shatterConnections, conn)
+	return conn
+end
+
+local TextChatService = game:GetService("TextChatService")
+
+-- Chat fallback: DefaultChatSystemChatEvents no longer exists in games on the
+-- TextChatService pipeline, so every chat command went through it silently
+-- died. Falls back to TextChannels:SendAsync when the legacy remote is absent.
+local function sendChat(text, _channel)
+	text = tostring(text or "")
+	local legacy = pcall(function()
+		local chatEvents = gsReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+		local request = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
+		if not request then error("legacy chat missing") end
+		request:FireServer(text, "All")
+	end)
+	if legacy then return true end
+	return pcall(function()
+		local channels = TextChatService:FindFirstChild("TextChannels")
+		local channel = channels and (channels:FindFirstChild("RBXGeneral") or channels:FindFirstChild("General"))
+		if not channel then error("no text channel") end
+		channel:SendAsync(text)
+	end)
+end
+
+-- R6 -> R15 limb fallback: ;attach / ;kill / ;void / ;freefall hard-coded
+-- Character["Left Arm"], which throws in every R15 game.
+local SHATTER_LIMBS = {
+	["Left Arm"] = { "Left Arm", "LeftUpperArm", "LeftLowerArm", "LeftHand" },
+	["Right Arm"] = { "Right Arm", "RightUpperArm", "RightLowerArm", "RightHand" },
+	["Left Leg"] = { "Left Leg", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot" },
+	["Right Leg"] = { "Right Leg", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
+	["Torso"] = { "Torso", "UpperTorso" },
+	["Head"] = { "Head" },
+}
+local function limbOf(character, name)
+	if not character then return nil end
+	for _, candidate in ipairs(SHATTER_LIMBS[name] or { name }) do
+		local part = character:FindFirstChild(candidate)
+		if part and part:IsA("BasePart") then return part end
+	end
+	return nil
+end
+
 -- Call the previous run's unload hook first so re-executing never stacks.
 do
 	local ok, env = pcall(function() return getgenv() end)
@@ -111,15 +162,6 @@ do
 end
 CurrentNormal = LP.DevCameraOcclusionMode
 
-do
-	local cam = gsWorkspace.CurrentCamera
-	if cam then
-		cam.Changed:Connect(function()
-			cam.FieldOfView = 70
-		end)
-	end
-end
-
 removedInvisParts = {}
 fogOriginal = nil
 oofing = false
@@ -150,10 +192,15 @@ end
 
 -- Important Functions
 function view(plr)
-	if plr.Character.Humanoid ~= nil then
-		gsWorkspace.CurrentCamera.CameraSubject = plr.Character.Humanoid
+	local cam = gsWorkspace.CurrentCamera
+	if not cam then return end
+	local char = typeof(plr) == "Instance" and plr.Character or nil
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		cam.CameraSubject = humanoid
 	else
-		gsWorkspace.CurrentCamera.CameraSubject = plr.Character.Head
+		local head = char and char:FindFirstChild("Head")
+		if head then cam.CameraSubject = head end
 	end
 end
 function unlockWS()
@@ -171,34 +218,47 @@ function lockWS()
 	end
 end
 function FEGodmode()
+	local char = LP.Character
+	if not char then return end
+	local oldHumanoid = char:FindFirstChildOfClass("Humanoid")
+	if not oldHumanoid then return end
+	local cam = gsWorkspace.CurrentCamera
 	local changeview = false
-	if gsWorkspace.CurrentCamera.CameraSubject == LP.Character.Humanoid or gsWorkspace.CurrentCamera.CameraSubject == LP.Character then
+	if cam and (cam.CameraSubject == oldHumanoid or cam.CameraSubject == char) then
 		changeview = true
 	end
-	LP.Character.Humanoid.Name = "1"
-	local l = LP.Character["1"]:Clone()
-	l.Parent = LP.Character
+	char.Humanoid.Name = "1"
+	local l = char["1"]:Clone()
+	l.Parent = char
 	l.Name = "Humanoid"
 	task.wait(0.1)
-	LP.Character["1"]:Destroy()
-	if changeview then
-		game:GetService("Workspace").CurrentCamera.CameraSubject = LP.Character
+	char["1"]:Destroy()
+	if changeview and cam then
+		cam.CameraSubject = char
 	end
-	LP.Character.Animate.Disabled = true
-	task.wait(0.1)
-	LP.Character.Animate.Disabled = false
-	LP.Character.Humanoid.DisplayDistanceType = "None"
+	local animate = char:FindFirstChild("Animate")
+	if animate then
+		animate.Disabled = true
+		task.wait(0.1)
+		animate.Disabled = false
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum then hum.DisplayDistanceType = "None" end
 end
 function RocketPropulsion(maxthrust,maxspeed,thrustp,targetplr,name)
+	local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	local targetRoot = targetplr and targetplr.Character and targetplr.Character:FindFirstChild("HumanoidRootPart")
+	if not root or not targetRoot then return nil end
 	local l = Instance.new("RocketPropulsion")
-	l.Parent = LP.Character.HumanoidRootPart
+	l.Parent = root
 	l.CartoonFactor = 1
 	l.MaxThrust = maxthrust
 	l.MaxSpeed = maxspeed
 	l.ThrustP = thrustp
 	l.Name = name
-	l.Target = targetplr.Character.HumanoidRootPart
+	l.Target = targetRoot
 	l:Fire()
+	return l
 end
 function createIntro(style, msg, length)
 	if gsCoreGui:FindFirstChild("Notification") then
@@ -340,7 +400,7 @@ end
 Compliments = {" is the coolest person in this server!", ", I really like your avatar!", ", I really want to be your friend!", " is truly amazing. Truly!", " is incredible!", ", you are my favourite here!!", ", I am complimenting you right now at this very moment.", " you are really awesome", " when will you be my friend!?", " is such a great person", " is a fantastic person!"}
 function complimentplr(player)
 	local plrName = player.Name
-	game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(plrName..Compliments[math.random(1, #Compliments)], "All")
+	sendChat(plrName..Compliments[math.random(1, #Compliments)])
 end
 function createINFO(player)
 	local InfoGUIv2 = Instance.new("ScreenGui")
@@ -410,7 +470,7 @@ function createINFO(player)
 	playerAvatar.BackgroundColor3 = Color3.new(1, 1, 1)
 	playerAvatar.Position = UDim2.new(0, 85, 0, 10)
 	playerAvatar.Size = UDim2.new(0, 85, 0, 85)
-	playerAvatar.Image = "http://www.roblox.com/Thumbs/Avatar.ashx?x=150&y=150&Format=Png&username="..player.Name
+	playerAvatar.Image = "rbxthumb://type=AvatarHeadShot&id="..player.UserId.."&w=150&h=150"
 	playerAccAge.Name = "playerAccAge"
 	playerAccAge.Parent = Frame_4
 	playerAccAge.BackgroundColor3 = Color3.new(1, 1, 1)
@@ -442,7 +502,9 @@ function createINFO(player)
 	playerOs.Position = UDim2.new(0, 5, 0, 161)
 	playerOs.Size = UDim2.new(0, 250, 0, 30)
 	playerOs.Font = Enum.Font.SourceSansLight
-	playerOs.Text = "Player OS: "..player.OsPlatform
+	local osName = "Unknown"
+	pcall(function() osName = tostring(player.OsPlatform) end)
+	playerOs.Text = "Player OS: "..osName
 	playerOs.TextColor3 = Color3.new(0.0784314, 0.0784314, 0.0784314)
 	playerOs.TextScaled = true
 	playerOs.TextSize = 14
@@ -454,15 +516,19 @@ function createINFO(player)
 	playerMembership.Position = UDim2.new(0, 5, 0, 191)
 	playerMembership.Size = UDim2.new(0, 250, 0, 30)
 	playerMembership.Font = Enum.Font.SourceSansLight
-	if player.MembershipType == Enum.MembershipType.None then
-		playerMembership.Text = "No builder's club."
-	elseif player.MembershipType == Enum.MembershipType.BuildersClub then
-		playerMembership.Text = "Builder's club!"
-	elseif player.MembershipType == Enum.MembershipType.TurboBuildersClub then
-		playerMembership.Text = "Turbo Builder's club!"
-	elseif player.MembershipType == Enum.MembershipType.OutrageousBuildersClub then
-		playerMembership.Text = "Outrageous Builder's club!"
-	end
+	local membershipName = "Free"
+	pcall(function()
+		if player.MembershipType == Enum.MembershipType.None then
+			membershipName = "No builder's club."
+		elseif player.MembershipType == Enum.MembershipType.BuildersClub then
+			membershipName = "Builder's club!"
+		elseif player.MembershipType == Enum.MembershipType.TurboBuildersClub then
+			membershipName = "Turbo Builder's club!"
+		elseif player.MembershipType == Enum.MembershipType.OutrageousBuildersClub then
+			membershipName = "Outrageous Builder's club!"
+		end
+	end)
+	playerMembership.Text = membershipName
 	playerMembership.TextColor3 = Color3.new(0.0784314, 0.0784314, 0.0784314)
 	playerMembership.TextScaled = true
 	playerMembership.TextSize = 14
@@ -530,7 +596,7 @@ function createINFO(player)
 			dragInput = input
 		end
 	end)
-	UserInputService.InputChanged:Connect(function(input)
+	on(UserInputService.InputChanged, function(input)
 		if input == dragInput and dragging and Frame.Size == UDim2.new(0, 265, 0, 302) then
 			update(input)
 		end
@@ -539,8 +605,8 @@ end
 function clientSided()
 	Notification("info", "This command is for the client (you) only, no one else can see!", 6)
 end
-searchCmds={"1 print [msg] - Prints a message to the developer console","2 warn [msg] - Warns a message to the developer console","3 sit - Makes you sit","4 god - Activates FE Godmode (breaks tools)","5 view [plr] - Changes your camera subject to another player","6 unview - Changes your camera back to your player","7 gravity [num] - Changes workspace gravity to [num]","8 ungravity - Reverts workspace gravity to game's default","9 goto [plr] - Teleports you to a player","10 fecheck - Checks whether the game is FE or not","11 lockws - Locks the whole workspace","12 unlockws - Unlocks the whole workspace","13 noclip - Allows you to walk through walls and other objects","14 clip - Stops noclip, can collide","15 follow [plr] / [num] - Makes you follow a player constantly, optional [num] for how far away to follow","16 unfollow - Stops you from following","17 fling [plr] / [pow] - Uses your character to fling a player, optional [pow] for how much power to put into the fling","18 unfling - Stops you from flinging","19 trail [plr] / [num] - Makes you trail (walk infront) of a player constantly, optional [num] for how far away to trail","20 untrail - Stops you from trailing","21 annoy [plr] - Loop teleports you to the player","22 unannoy - Stops loop teleporting you","23 reset - Resets your character","24 grespawn - Respawns your character, best for use after FE godmode","25 respawn - Respawns your character, best to use if grespawn fails to work","26 speed // ws [num] - Changes your walkspeed (speed or ws) to [num]","27 jumppower // jp [num] - Changes your jumppower (jumppower or jp) to [num]","28 hipheight // hh [num] - Changes your hipheight (hipheight or hh) to [num]","29 default - Changes your walkspeed, jumppower and hipheight back to normal","30 credits - Displays admin credits (by illremember#3799)","31 attach [plr] - Attaches you to a player, tool required","32 fly / [speed] - Enables fly, optional [speed] for how fast to fly","33 unfly - Disables fly","34 kill [plr] - Kills a player, tool required","35 bring [plr] - Brings a player, tool required","36 naked - Displays avatar body colours","37 nolimbs - Deletes all your arms and legs","38 noarms - Deletes both your arms","39 nolegs - Deletes both your legs","40 antikick [on/off] - Blocks all remotes for antikick when on, disables when off","41 blockremote [remote] / [service] - Blocks a remote from firing, optional [service] for where the remote is located","42 remotespy [on/off] - Prints all remotes to developer console when on when fired, stops printing when off","43 bang [plr] / [speed] - Bangs a player, optional [speed] to set animation adjust speed","44 unbang - Stops bang player","45 spam [msg] - Spams [msg] in chat","46 spamdelay [num] - Sets how long to wait in between spamming","47 unspam - Stops spamming","48 info [plr] - Creates GUI with information about player account, shows Account age, membership and account ID","49 age [plr] - Chats account age of player","50 invisible - Enables FE invisibility, by Timeless","51 walk [plr] - Begins to make you loop walk towards player","52 glitch [plr] / [num] - Glitches a player, tool required, optional [num] for strength of glitch","53 tp [plr] [plr] - Teleports a player to another player, tool required","54 givetool [plr] / [tool] - Gives your current equipped tool to player, optional [tool] to pick a tool by name from your inventory","55 givealltools [plr] - Gives all tools currently equipped and in inventory to player","56 blockhats - Removes mesh of all accessories","57 blocktool - Removes mesh of currently equipped tool","58 orbit [plr] - Begins to make you orbit around a player","59 unorbit - Stops you orbiting a player","60 pos - Shows your current position","61 savepos - Saves your current position","62 loadpos - Loads your current position from savepos","63 tppos [num] [num] [num] - Teleports you to position [num], [num], [num]","64 pmspam [plr] [msg] - Makes you spam a player's pm with [msg]","65 unpmspam - Stops spamming a player's pm","66 wsvis [num] - Changes all parts in workspace to [num] transparency","67 bringobj [obj] / [num] - Brings an object in the workspace to you, optional [num] for how far away to bring object","68 cbring [plr] - Brings a player to you constantly on client","69 uncbring - Stops bringing a player to you on client","70 cfreeze [plr] - Freezes a player on your client","71 uncfreeze / [plr] - Unfreezes a player on your cleint","72 unattach - Unattaches you from a player","73 reach [on/off] / [num] - Activates/Deactivates reach for currently equipped tool, optional [num] for how long the reach should be","74 droptool / [tool] - Drops a tool into the workspace, optional [tool] command for which tool to drop","75 drophats - Drops all your accessories into the workspace","76 hidecmdbar - Hides the command bar","77 showcmdbar - Shows the command bar","78 prefix [key] - Changes your prefix to [key] must be 1 character","79 removeinvis - Removes all invisible parts in workspace","80 removefog - Removes fog in lighting","81 animation [id/gui] / [speed] - Makes you play an animation with [id], optional [speed] for adjusting animation speed OR [gui] to open Energize animation GUI","82 btools - Gives you btools for deleting, copying and dragging (client side)","83 esp [plr] - Enables an esp for that player, credits to Infinite Yield","84 unesp / [plr] - Disables all esp, optional [plr] for disabling esp just for that player","85 dice - Chats you rolling a dice for 1, 2, 3, 4, 5 or 6","86 random [min] [max] - Chats you picking a random number between [min] and [max]","87 closegame - Shutsdown/closes your game","88 savetool / [tool] - Saves a tool to your player equipped, optional [tool] for which tool to save in your inventory","89 loadtool / [tool] - Loads a tool from your player, optional [tool] for which tool to load by name","90 savealltool - Saves all tools in your character/inventory","91 loadalltool - Loads all tools in your player saved tools","92 clicktp / [key] - Enables click teleport, optional [key] to set a key instead of clicking","93 clickdel / [key] - Enables click delete part, optional [key] to set a key instead of clicking","94 unclicktp - Disables clicktp","95 unclickdel - Disables clickdel","96 shutdown - Attempts a server shutdown","97 chatlogs - Opens up a chat log gui with options to print chat to developer console","98 stopadmin - Disables currently running admin completely","99 freecam / [speed] - Enables freecam (like flying but not in character), optional [speed] for how fast the freecam should go","100 unfreecam // unfc - Disables freecam","101 fctp [plr] - Teleports your freecam to player","102 gotofc - Teleports you to current freecam position","103 cmds - Opens up this GUI with commands","104 fullcredits - Shows full individual credits for all help with the admin","105 hotkey [key] [cmd] - Creates a hotkey that executes [cmd] when [key] is pressed","106 removehotkey [key] - Removes a hotkey with [key]","107 removeallhotkey - Removes all current hotkeys for commands","108 printhotkeys - Prints all current existing hotkeys","109 os [plr] - Chats the current OS of a player","110 spin [plr] - Makes you spin with a player, tool required","111 unspin - Stops you spinning a player/teleporting to a player","112 explorer - Loads DEX explorer","113 maxzoom [num] - Changes your maxzoom to number","114 stare [plr] - Makes you stare at another player","115 unstare [plr] - Makes you stop staring at player","116 tempgod - Enables temporary FE godmode, does not work on all games, does not break tools","117 void [plr] - Teleports you and a player to the void, requires a tool","118 freefall [plr] - Makes you and a player freefall to the ground","119 version - Shows current admin's version","120 shiftlockon - Enables shift lock if not enabled by game developer","121 copychat [plr] - Makes you copy the chat player says, use uncopychat to stop copying chat","122 newattach [plr] - Does not FE Godmode you, requires 2 tools, attaches you to player","123 newkill [plr] - Does not FE Godmode you, requires 2 tools, kills player","124 newbring [plr] - Does not FE Godmode you, requires 2 tools, brings player","125 spawn [ws/jp/hh/god] [num] - Sets your walkspeed/jumppower/hipheight to number whenever you respawn, or makes you FE Godded whenever you respawn","126 unspawn - Stops you spawning with stats set by "..commandPrefix.."spawn","127 autosavetool [on/off] - Auto saves your tools when you reset","128 beginbot / [mode] - Makes you a bot for other players, type just "..commandPrefix.."beginbot to print available modes","129 endbot / [mode] - Ends "..commandPrefix.."beginbot, optional [mode] to disable one mode only","130 stopsit - Disables your ability to sit","131 gosit - Enables your ability to sit","132 spawnpoint - Sets your spawnpoint for whenever you reset to where you are","133 nospawn - Removes your spawnpoint","134 chaterror - Creates a chat error, works best first time","135 bypass [on/off] - Changes certain commands like "..commandPrefix.."fly so they are not detected by most anti-exploits", "136 fixcam - Fixes your camera in case it breaks", "137 gotoobj [obj] - Teleports you to a part in the workspace, make sure you put the name properly!", "138 breakcam - Makes it so your camera can go through parts, fixed with "..commandPrefix.."fixcam", "139 inviscam - Makes it so your camera goes through parts and makes them transparent so your character is always visible, fixed with "..commandPrefix.."fixcam", "140 printobj / [key] - Prints the object's path clicked to developer console, optional [key] for key pressed instead of click", "141 unprintobj - Stops printobj from running", "142 hotkeyfc [goto/unfc] - If freecam is set as a hotkey, chooses whether to use unfreecam or gotofc when disabling through a hotkey", "143 carpet [plr] - Makes you a carpet for a player", "144 uncarpet - Stops carpet", "145 brickcreate [num] / [pos] [pos] [pos] - Creates [num] amount of bricks from accessories, wont work in all games, optional [pos] for position to create bricks", "146 uncopychat - Stops copying chat", "147 forward / [speed] - Makes you automatically move forward default speed is 1", "148 unforward - Stops you moving automatically forward from forward", "149 id [plr] - Makes you chat the user ID of the player", "150 spinhats / [pow] - Makes all your accessories begin to spin around! Credit to xFunnieuss.", "151 unspinhats - Stops spinhats from spinning accessories", "152 headless - Makes you headless, but cannot control your character after, use grespawn to reset", "153 savemap - Saves the current workspace/map", "154 loadmap - Loads map saved by savemap", "155 creatorid - Changes your user ID to the game creator's user ID", "156 gameid - Shows the game's ID", "157 delobj [obj] - Allows you to delete an object in the workspace by name", "158 glide [plr] / [speed] - Makes you glide towards a player, optional [speed] for the speed of gliding", "159 stutter [on/off] - Makes your character begin stuttering as you move", "160 platform - Creates a platform on your client that you can stand on, deletes in 20 seconds", "161 servertime - Gets the server time", "162 ride [plr] - Makes you ride a player's head", "163 unride [plr] - Makes you stop riding a player's head", "164 cmute [plr] - Client mutes a player, useful for muting spammers", "165 uncmute - Unmutes a player that has been cmuted", "166 hat [plr] - Makes you carpet a player, but on their head", "167 unhat - Stops hat from running", "168 chat [msg] - Makes you chat a string, useful for hotkeys"}
-CMDS={"print [msg]","warn [msg]","sit","god","view [plr]","unview","gravity [num]","ungravity","goto [plr]","fecheck","lockws","unlockws","noclip","clip","follow [plr] / [num]","unfollow","fling [plr] / [pow]","unfling","trail [plr] / [num]","untrail","annoy [plr]","unannoy","reset","grespawn","respawn","speed // ws [num]","jumppower // jp [num]","hipheight // hh [num]","default","credits","attach [plr]","fly / [speed]","unfly","kill [plr]","bring [plr]","naked","nolimbs","noarms","nolegs","antikick [on/off]","blockremote [remote] / [service]","remotespy [on/off]","bang [plr] / [speed]","unbang","spam [msg]","spamdelay [num]","unspam","info [plr]","age [plr]","invisible","walk [plr]","glitch [plr] / [num]","tp [plr] [plr]","givetool [plr] / [tool]","givealltools [plr]","blockhats","blocktool","orbit [plr]","unorbit","pos","savepos","loadpos","tppos [num] [num] [num]","pmspam [plr] [msg]","unpmspam","wsvis [num]","bringobj [obj] / [num]","cbring [plr] / [num]","uncbring","cfreeze [plr]","uncfreeze / [plr]","unattach","reach [on/off] / [num]","droptool / [tool]","drophats","hidecmdbar","showcmdbar","prefix [key]","removeinvis","removefog","animation [id/gui] / [speed]","btools","esp [plr]","unesp / [plr]","dice","random [min] [max]","closegame","savetool / [tool]","loadtool / [tool]","savealltool","loadalltool","clicktp / [key]","clickdel / [key]","unclicktp","unclickdel","oof","chatlogs","stopadmin","freecam / [speed] // fc / [speed]","unfreecam // unfc","gotofc","cmds","fullcredits","hotkey [key] [cmd]","removehotkey [key]","removeallhotkey","printhotkeys","os [plr]","spin [plr]","unspin","fctp [plr]","explorer","maxzoom [num]","stare [plr]","unstare [plr]","tempgod","void [plr]","freefall [plr]","version","shiftlockon","copychat [plr]","newattach [plr]","newkill [plr]","newbring [plr]","spawn [ws/jp/hh/god] [num]","unspawn","autosavetool [on/off]","beginbot / [mode]","endbot / [mode]","stopsit","gosit","spawnpoint","nospawn","chaterror", "bypass [on/off]", "fixcam", "gotoobj [obj]", "breakcam", "inviscam", "printobj / [key]", "unprintobj", "hotkeyfc [goto/unfc]", "carpet [plr]", "uncarpet", "brickcreate [num] / [pos] [pos] [pos]", "uncopychat", "forward / [speed]", "unforward", "id [plr]", "spinhats / [pow]", "unspinhats", "headless", "savemap", "loadmap", "creatorid", "gameid", "delobj [obj]", "glide [plr] / [speed]", "stutter [on/off]", "platform", "servertime", "ride [plr]", "unride", "cmute [plr]", "uncmute", "hat [plr]", "unhat", "chat [msg]"} -- 168
+searchCmds={"1 print [msg] - Prints a message to the developer console","2 warn [msg] - Warns a message to the developer console","3 sit - Makes you sit","4 god - Activates FE Godmode (breaks tools)","5 view [plr] - Changes your camera subject to another player","6 unview - Changes your camera back to your player","7 gravity [num] - Changes workspace gravity to [num]","8 ungravity - Reverts workspace gravity to game's default","9 goto [plr] - Teleports you to a player","10 fecheck - Checks whether the game is FE or not","11 lockws - Locks the whole workspace","12 unlockws - Unlocks the whole workspace","13 noclip - Allows you to walk through walls and other objects","14 clip - Stops noclip, can collide","15 follow [plr] / [num] - Makes you follow a player constantly, optional [num] for how far away to follow","16 unfollow - Stops you from following","17 fling [plr] / [pow] - Uses your character to fling a player, optional [pow] for how much power to put into the fling","18 unfling - Stops you from flinging","19 trail [plr] / [num] - Makes you trail (walk infront) of a player constantly, optional [num] for how far away to trail","20 untrail - Stops you from trailing","21 annoy [plr] - Loop teleports you to the player","22 unannoy - Stops loop teleporting you","23 reset - Resets your character","24 grespawn - Respawns your character, best for use after FE godmode","25 respawn - Respawns your character, best to use if grespawn fails to work","26 speed // ws [num] - Changes your walkspeed (speed or ws) to [num]","27 jumppower // jp [num] - Changes your jumppower (jumppower or jp) to [num]","28 hipheight // hh [num] - Changes your hipheight (hipheight or hh) to [num]","29 default - Changes your walkspeed, jumppower and hipheight back to normal","30 credits - Displays admin credits (by illremember#3799)","31 attach [plr] - Attaches you to a player, tool required","32 fly / [speed] - Enables fly, optional [speed] for how fast to fly","33 unfly - Disables fly","34 kill [plr] - Kills a player, tool required","35 bring [plr] - Brings a player, tool required","36 naked - Displays avatar body colours","37 nolimbs - Deletes all your arms and legs","38 noarms - Deletes both your arms","39 nolegs - Deletes both your legs","40 antikick [on/off] - Blocks all remotes for antikick when on, disables when off","41 blockremote [remote] / [service] - Blocks a remote from firing, optional [service] for where the remote is located","42 remotespy [on/off] - Prints all remotes to developer console when on when fired, stops printing when off","43 bang [plr] / [speed] - Bangs a player, optional [speed] to set animation adjust speed","44 unbang - Stops bang player","45 spam [msg] - Spams [msg] in chat","46 spamdelay [num] - Sets how long to wait in between spamming","47 unspam - Stops spamming","48 info [plr] - Creates GUI with information about player account, shows Account age, membership and account ID","49 age [plr] - Chats account age of player","50 invisible - Enables FE invisibility, by Timeless","51 walk [plr] - Begins to make you loop walk towards player","52 glitch [plr] / [num] - Glitches a player, tool required, optional [num] for strength of glitch","53 tp [plr] [plr] - Teleports a player to another player, tool required","54 givetool [plr] / [tool] - Gives your current equipped tool to player, optional [tool] to pick a tool by name from your inventory","55 givealltools [plr] - Gives all tools currently equipped and in inventory to player","56 blockhats - Removes mesh of all accessories","57 blocktool - Removes mesh of currently equipped tool","58 orbit [plr] - Begins to make you orbit around a player","59 unorbit - Stops you orbiting a player","60 pos - Shows your current position","61 savepos - Saves your current position","62 loadpos - Loads your current position from savepos","63 tppos [num] [num] [num] - Teleports you to position [num], [num], [num]","64 pmspam [plr] [msg] - Makes you spam a player's pm with [msg]","65 unpmspam - Stops spamming a player's pm","66 wsvis [num] - Changes all parts in workspace to [num] transparency","67 bringobj [obj] / [num] - Brings an object in the workspace to you, optional [num] for how far away to bring object","68 cbring [plr] - Brings a player to you constantly on client","69 uncbring - Stops bringing a player to you on client","70 cfreeze [plr] - Freezes a player on your client","71 uncfreeze / [plr] - Unfreezes a player on your cleint","72 unattach - Unattaches you from a player","73 reach [on/off] / [num] - Activates/Deactivates reach for currently equipped tool, optional [num] for how long the reach should be","74 droptool / [tool] - Drops a tool into the workspace, optional [tool] command for which tool to drop","75 drophats - Drops all your accessories into the workspace","76 hidecmdbar - Hides the command bar","77 showcmdbar - Shows the command bar","78 prefix [key] - Changes your prefix to [key] must be 1 character","79 removeinvis - Removes all invisible parts in workspace","80 removefog - Removes fog in lighting","81 animation [id/gui] / [speed] - Makes you play an animation with [id], optional [speed] for adjusting animation speed OR [gui] to open Energize animation GUI","82 btools - Gives you btools for deleting, copying and dragging (client side)","83 esp [plr] - Enables an esp for that player, credits to Infinite Yield","84 unesp / [plr] - Disables all esp, optional [plr] for disabling esp just for that player","85 dice - Chats you rolling a dice for 1, 2, 3, 4, 5 or 6","86 random [min] [max] - Chats you picking a random number between [min] and [max]","87 closegame - Shutsdown/closes your game","88 savetool / [tool] - Saves a tool to your player equipped, optional [tool] for which tool to save in your inventory","89 loadtool / [tool] - Loads a tool from your player, optional [tool] for which tool to load by name","90 savealltool - Saves all tools in your character/inventory","91 loadalltool - Loads all tools in your player saved tools","92 clicktp / [key] - Enables click teleport, optional [key] to set a key instead of clicking","93 clickdel / [key] - Enables click delete part, optional [key] to set a key instead of clicking","94 unclicktp - Disables clicktp","95 unclickdel - Disables clickdel","96 shutdown - Attempts a server shutdown","97 chatlogs - Opens up a chat log gui with options to print chat to developer console","98 stopadmin - Disables currently running admin completely","99 freecam / [speed] - Enables freecam (like flying but not in character), optional [speed] for how fast the freecam should go","100 unfreecam // unfc - Disables freecam","101 fctp [plr] - Teleports your freecam to player","102 gotofc - Teleports you to current freecam position","103 cmds - Opens up this GUI with commands","104 fullcredits - Shows full individual credits for all help with the admin","105 hotkey [key] [cmd] - Creates a hotkey that executes [cmd] when [key] is pressed","106 removehotkey [key] - Removes a hotkey with [key]","107 removeallhotkey - Removes all current hotkeys for commands","108 printhotkeys - Prints all current existing hotkeys","109 os [plr] - Chats the current OS of a player","110 spin [plr] - Makes you spin with a player, tool required","111 unspin - Stops you spinning a player/teleporting to a player","112 explorer - Loads DEX explorer","113 maxzoom [num] - Changes your maxzoom to number","114 stare [plr] - Makes you stare at another player","115 unstare [plr] - Makes you stop staring at player","116 tempgod - Enables temporary FE godmode, does not work on all games, does not break tools","117 void [plr] - Teleports you and a player to the void, requires a tool","118 freefall [plr] - Makes you and a player freefall to the ground","119 version - Shows current admin's version","120 shiftlockon - Enables shift lock if not enabled by game developer","121 copychat [plr] - Makes you copy the chat player says, use uncopychat to stop copying chat","122 newattach [plr] - Does not FE Godmode you, requires 2 tools, attaches you to player","123 newkill [plr] - Does not FE Godmode you, requires 2 tools, kills player","124 newbring [plr] - Does not FE Godmode you, requires 2 tools, brings player","125 spawn [ws/jp/hh/god] [num] - Sets your walkspeed/jumppower/hipheight to number whenever you respawn, or makes you FE Godded whenever you respawn","126 unspawn - Stops you spawning with stats set by "..commandPrefix.."spawn","127 autosavetool [on/off] - Auto saves your tools when you reset","128 beginbot / [mode] - Makes you a bot for other players, type just "..commandPrefix.."beginbot to print available modes","129 endbot / [mode] - Ends "..commandPrefix.."beginbot, optional [mode] to disable one mode only","130 stopsit - Disables your ability to sit","131 gosit - Enables your ability to sit","132 spawnpoint - Sets your spawnpoint for whenever you reset to where you are","133 nospawn - Removes your spawnpoint","134 chaterror - Creates a chat error, works best first time","135 bypass [on/off] - Changes certain commands like "..commandPrefix.."fly so they are not detected by most anti-exploits", "136 fixcam - Fixes your camera in case it breaks", "137 gotoobj [obj] - Teleports you to a part in the workspace, make sure you put the name properly!", "138 breakcam - Makes it so your camera can go through parts, fixed with "..commandPrefix.."fixcam", "139 inviscam - Makes it so your camera goes through parts and makes them transparent so your character is always visible, fixed with "..commandPrefix.."fixcam", "140 printobj / [key] - Prints the object's path clicked to developer console, optional [key] for key pressed instead of click", "141 unprintobj - Stops printobj from running", "142 hotkeyfc [goto/unfc] - If freecam is set as a hotkey, chooses whether to use unfreecam or gotofc when disabling through a hotkey", "143 carpet [plr] - Makes you a carpet for a player", "144 uncarpet - Stops carpet", "145 brickcreate [num] / [pos] [pos] [pos] - Creates [num] amount of bricks from accessories, wont work in all games, optional [pos] for position to create bricks", "146 uncopychat - Stops copying chat", "147 forward / [speed] - Makes you automatically move forward default speed is 1", "148 unforward - Stops you moving automatically forward from forward", "149 id [plr] - Makes you chat the user ID of the player", "150 spinhats / [pow] - Makes all your accessories begin to spin around! Credit to xFunnieuss.", "151 unspinhats - Stops spinhats from spinning accessories", "152 headless - Makes you headless, but cannot control your character after, use grespawn to reset", "153 savemap - Saves the current workspace/map", "154 loadmap - Loads map saved by savemap", "155 creatorid - Changes your user ID to the game creator's user ID", "156 gameid - Shows the game's ID", "157 delobj [obj] - Allows you to delete an object in the workspace by name", "158 glide [plr] / [speed] - Makes you glide towards a player, optional [speed] for the speed of gliding", "159 stutter [on/off] - Makes your character begin stuttering as you move", "160 platform - Creates a platform on your client that you can stand on, deletes in 20 seconds", "161 servertime - Gets the server time", "162 ride [plr] - Makes you ride a player's head", "163 unride [plr] - Makes you stop riding a player's head", "164 cmute [plr] - Client mutes a player, useful for muting spammers", "165 uncmute - Unmutes a player that has been cmuted", "166 hat [plr] - Makes you carpet a player, but on their head", "167 unhat - Stops hat from running", "168 chat [msg] - Makes you chat a string, useful for hotkeys", "169 rejoin - Rejoins the same server", "170 serverhop - Hops to a random other server in this game", "171 fov [num] - Sets your field of view, no number resets to 70", "172 fullbright - Full brightness, no shadows or fog", "173 unfullbright - Restores lighting after fullbright", "174 antiafk - Stops you from being kicked while idle", "175 unantiafk - Disables anti-afk", "176 re - Alternative to reset", "177 unload - Disables the admin completely (same as stopadmin)"}
+CMDS={"print [msg]","warn [msg]","sit","god","view [plr]","unview","gravity [num]","ungravity","goto [plr]","fecheck","lockws","unlockws","noclip","clip","follow [plr] / [num]","unfollow","fling [plr] / [pow]","unfling","trail [plr] / [num]","untrail","annoy [plr]","unannoy","reset","grespawn","respawn","speed // ws [num]","jumppower // jp [num]","hipheight // hh [num]","default","credits","attach [plr]","fly / [speed]","unfly","kill [plr]","bring [plr]","naked","nolimbs","noarms","nolegs","antikick [on/off]","blockremote [remote] / [service]","remotespy [on/off]","bang [plr] / [speed]","unbang","spam [msg]","spamdelay [num]","unspam","info [plr]","age [plr]","invisible","walk [plr]","glitch [plr] / [num]","tp [plr] [plr]","givetool [plr] / [tool]","givealltools [plr]","blockhats","blocktool","orbit [plr]","unorbit","pos","savepos","loadpos","tppos [num] [num] [num]","pmspam [plr] [msg]","unpmspam","wsvis [num]","bringobj [obj] / [num]","cbring [plr] / [num]","uncbring","cfreeze [plr]","uncfreeze / [plr]","unattach","reach [on/off] / [num]","droptool / [tool]","drophats","hidecmdbar","showcmdbar","prefix [key]","removeinvis","removefog","animation [id/gui] / [speed]","btools","esp [plr]","unesp / [plr]","dice","random [min] [max]","closegame","savetool / [tool]","loadtool / [tool]","savealltool","loadalltool","clicktp / [key]","clickdel / [key]","unclicktp","unclickdel","oof","chatlogs","stopadmin","freecam / [speed] // fc / [speed]","unfreecam // unfc","gotofc","cmds","fullcredits","hotkey [key] [cmd]","removehotkey [key]","removeallhotkey","printhotkeys","os [plr]","spin [plr]","unspin","fctp [plr]","explorer","maxzoom [num]","stare [plr]","unstare [plr]","tempgod","void [plr]","freefall [plr]","version","shiftlockon","copychat [plr]","newattach [plr]","newkill [plr]","newbring [plr]","spawn [ws/jp/hh/god] [num]","unspawn","autosavetool [on/off]","beginbot / [mode]","endbot / [mode]","stopsit","gosit","spawnpoint","nospawn","chaterror", "bypass [on/off]", "fixcam", "gotoobj [obj]", "breakcam", "inviscam", "printobj / [key]", "unprintobj", "hotkeyfc [goto/unfc]", "carpet [plr]", "uncarpet", "brickcreate [num] / [pos] [pos] [pos]", "uncopychat", "forward / [speed]", "unforward", "id [plr]", "spinhats / [pow]", "unspinhats", "headless", "savemap", "loadmap", "creatorid", "gameid", "delobj [obj]", "glide [plr] / [speed]", "stutter [on/off]", "platform", "servertime", "ride [plr]", "unride", "cmute [plr]", "uncmute", "hat [plr]", "unhat", "chat [msg]", "rejoin", "serverhop", "fov [num]", "unfov", "fullbright", "unfullbright", "antiafk", "unantiafk", "re", "unload"} -- 178
 local CMDS_GUI_V2 = Instance.new("ScreenGui")
 local CMDSmain = Instance.new("Frame")
 local CMDSframemain = Instance.new("Frame")
@@ -760,7 +826,7 @@ cmdgui_midframe.InputChanged:Connect(function(input)
 		dragInput = input
 	end
 end)
-UserInputService.InputChanged:Connect(function(input)
+on(UserInputService.InputChanged, function(input)
 	if input == dragInput and dragging then
 		updateCMDS(input)
 	end
@@ -813,8 +879,11 @@ cmdsgui_SearchFunction.Changed:Connect(function()
 end)
 
 -- Command Execution
-LP.Chatted:Connect(function(chat)
-	run(chat)
+on(LP.Chatted, function(chat)
+	local ok, err = pcall(run, chat)
+	if not ok then
+		warn("[shattervast] command error: " .. tostring(err))
+	end
 end)
 
 run = function(msg)
@@ -869,7 +938,8 @@ CMDBARText.TextColor3 = Color3.new(0.933333, 0.933333, 0.933333)
 CMDBARText.TextScaled = true
 CMDBARText.TextSize = 14
 CMDBARText.TextWrapped = true
-Mouse.KeyDown:Connect(function(Key)
+on(Mouse.KeyDown, function(Key)
+	if stopped then return end
 	if Key == string.lower(commandPrefix) then
 		CMDBARText:CaptureFocus()
 		CMDBAR:TweenPosition(UDim2.new(0.015, 0, 0.95, 0), "Out", "Elastic", 0.5, true)
@@ -1070,7 +1140,7 @@ Frame_222.InputChanged:Connect(function(input)
 		dragInput = input
 	end
 end)
-UserInputService.InputChanged:Connect(function(input)
+on(UserInputService.InputChanged, function(input)
 	if input == dragInput and dragging then
 		updateChat(input)
 	end
@@ -1081,14 +1151,14 @@ function printChat(player, chat)
 end
 complimentReady = true
 for i,currentPlayersChatting in pairs(game:GetService("Players"):GetPlayers()) do
-	currentPlayersChatting.Chatted:Connect(function(chat)
+	on(currentPlayersChatting.Chatted, function(chat)
 		CreateChatText(currentPlayersChatting, chat)
 		if printingChat then
 			printChat(currentPlayersChatting, chat)
 		end
 		if copychatACTIVE then
 			if currentPlayersChatting == copychatplayer then
-				gsReplicatedStorage.DefaultChatSystemChatEvents.SayMessageRequest:FireServer(chat, "All")
+				sendChat(chat, "All")
 			end
 		end
 		if modeFling == true then
@@ -1120,7 +1190,7 @@ for i,currentPlayersChatting in pairs(game:GetService("Players"):GetPlayers()) d
 					else
 						for i,Others in pairs(findSinglePlayer(string.lower(string.sub(chat, 4)))) do
 							if Others == LP then
-								game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Don't be silly, I can't compliment myself!", "All")
+								sendChat("Don't be silly, I can't compliment myself!", "All")
 							else
 								complimentplr(Others)
 							end
@@ -1185,7 +1255,7 @@ for i,currentPlayersChatting in pairs(game:GetService("Players"):GetPlayers()) d
 		end
 	end)
 end
-game:GetService("Players").PlayerAdded:Connect(function(plr)
+on(game:GetService("Players").PlayerAdded, function(plr)
 	plr.Chatted:Connect(function(chat)
 		CreateChatText(plr, chat)
 		if printingChat then
@@ -1220,7 +1290,7 @@ game:GetService("Players").PlayerAdded:Connect(function(plr)
 					else
 						for i,Others in pairs(findSinglePlayer(string.lower(string.sub(chat, 4)))) do
 							if Others == LP then
-								game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Don't be silly, I can't compliment myself!", "All")
+								sendChat("Don't be silly, I can't compliment myself!", "All")
 							else
 								complimentplr(Others)
 							end
@@ -1316,110 +1386,185 @@ spinObj = ""
 rideACTIVE = false
 ridePLAYER = ""
 
-LPcurrenthumanoid = LP.Character.Humanoid
-game:GetService('RunService').Stepped:Connect(function()
-	if LP.Character.Humanoid ~= nil then
-		LPcurrenthumanoid = LP.Character.Humanoid
-	end
-	if noclip then
-		if LP.Character then
-			if LP.Character.Humanoid.RigType == Enum.HumanoidRigType.R6 then
-				LP.Character.Head.CanCollide = false
-				LP.Character.Torso.CanCollide = false
-				LP.Character["Left Leg"].CanCollide = false
-				LP.Character["Right Leg"].CanCollide = false
-				LP.Character["Left Arm"].CanCollide = false
-				LP.Character["Right Arm"].CanCollide = false
-			elseif LP.Character.Humanoid.RigType == Enum.HumanoidRigType.R15 then
-				LP.Character.Head.CanCollide = false
-				LP.Character.UpperTorso.CanCollide = false
-				LP.Character.LowerTorso.CanCollide = false
-				LP.Character.HumanoidRootPart.CanCollide = false
+LPcurrenthumanoid = nil
+on(game:GetService('RunService').Stepped, function()
+	local okLoop, loopErr = pcall(function()
+		local lpChar = LP.Character
+		local hum = lpChar and lpChar:FindFirstChildOfClass("Humanoid")
+		if hum then
+			LPcurrenthumanoid = hum
+		end
+		if lpChar and hum then
+			local lroot = lpChar:FindFirstChild("HumanoidRootPart")
+			if noclip and lroot then
+				if hum.RigType == Enum.HumanoidRigType.R6 then
+					local head = lpChar:FindFirstChild("Head")
+					local torso = limbOf(lpChar, "Torso")
+					local lLeg = limbOf(lpChar, "Left Leg")
+					local rLeg = limbOf(lpChar, "Right Leg")
+					local lArm = limbOf(lpChar, "Left Arm")
+					local rArm = limbOf(lpChar, "Right Arm")
+					if head then head.CanCollide = false end
+					if torso then torso.CanCollide = false end
+					if lLeg then lLeg.CanCollide = false end
+					if rLeg then rLeg.CanCollide = false end
+					if lArm then lArm.CanCollide = false end
+					if rArm then rArm.CanCollide = false end
+				else
+					local head = lpChar:FindFirstChild("Head")
+					local upper = lpChar:FindFirstChild("UpperTorso")
+					local lower = lpChar:FindFirstChild("LowerTorso")
+					if head then head.CanCollide = false end
+					if upper then upper.CanCollide = false end
+					if lower then lower.CanCollide = false end
+					lroot.CanCollide = false
+				end
+			end
+			if following and lroot then
+				local t = typeof(flwplr) == "Instance" and flwplr.Character
+				local troot = t and t:FindFirstChild("HumanoidRootPart")
+				if troot then
+					lroot.CFrame = troot.CFrame + troot.CFrame.LookVector * (tonumber(flwnum) or -5)
+				end
+			end
+			if trailing and lroot then
+				local t = typeof(trlplr) == "Instance" and trlplr.Character
+				local troot = t and t:FindFirstChild("HumanoidRootPart")
+				if troot then
+					lroot.CFrame = troot.CFrame + troot.CFrame.LookVector * (tonumber(trlnum) or 5)
+				end
+			end
+			if annoying and lroot then
+				local t = typeof(annplr) == "Instance" and annplr.Character
+				local troot = t and t:FindFirstChild("HumanoidRootPart")
+				if troot then
+					lroot.CFrame = troot.CFrame
+				end
+			end
+			if walkto and lroot then
+				local t = typeof(walkplr) == "Instance" and walkplr.Character
+				local troot = t and t:FindFirstChild("HumanoidRootPart")
+				if troot then
+					hum:MoveTo(troot.Position)
+				end
+			end
+			if cbringing and lroot then
+				local t = CBRINGplr and CBRINGplr.Character
+				local troot = t and t:FindFirstChild("HumanoidRootPart")
+				if troot then
+					troot.CFrame = lroot.CFrame + lroot.CFrame.LookVector * (tonumber(CBRINGamount) or 3)
+				end
+			end
+			if cbringingall and lroot then
+				for i,getbringplrs in pairs(gsPlayers:GetPlayers()) do
+					if getbringplrs ~= LP then
+						local t = getbringplrs.Character
+						local troot = t and t:FindFirstChild("HumanoidRootPart")
+						if troot then
+							troot.CFrame = lroot.CFrame + lroot.CFrame.LookVector * (tonumber(CBRINGamount) or 3)
+						end
+					end
+				end
+			end
+			if staring and lroot then
+				local ltorso = limbOf(lpChar, "Torso")
+				local t = typeof(stareplr) == "Instance" and stareplr.Character
+				local ttorso = t and limbOf(t, "Torso")
+				if ltorso and ttorso then
+					lroot.CFrame = CFrame.new(ltorso.Position, ttorso.Position)
+				end
+			end
+			if stopsitting then
+				hum.Sit = false
+			end
+			if cmdForward and lroot then
+				lroot.CFrame = lroot.CFrame + lroot.CFrame.LookVector * (tonumber(forwardSpeed) or 1)
 			end
 		end
-	end
-	if following then
-		LP.Character.HumanoidRootPart.CFrame = gsPlayers[flwplr.Name].Character.HumanoidRootPart.CFrame + gsPlayers[flwplr.Name].Character.HumanoidRootPart.CFrame.lookVector * flwnum
-	end
-	if trailing then
-		LP.Character.HumanoidRootPart.CFrame = gsPlayers[trlplr.Name].Character.HumanoidRootPart.CFrame + gsPlayers[trlplr.Name].Character.HumanoidRootPart.CFrame.lookVector * trlnum
-	end
-	if annoying then
-		LP.Character.HumanoidRootPart.CFrame = gsPlayers[annplr.Name].Character.HumanoidRootPart.CFrame
-	end
-	if walkto then
-		LP.Character.Humanoid:MoveTo(walkplr.Character.HumanoidRootPart.Position)
-	end
-	if cbringing then
-		CBRINGplr.Character.HumanoidRootPart.CFrame = LP.Character.HumanoidRootPart.CFrame + LP.Character.HumanoidRootPart.CFrame.lookVector * CBRINGamount
-	end
-	if cbringingall then
-		for i,getbringplrs in pairs(gsPlayers:GetPlayers()) do
-			if getbringplrs ~= LP then
-				getbringplrs.Character.HumanoidRootPart.CFrame = LP.Character.HumanoidRootPart.CFrame + LP.Character.HumanoidRootPart.CFrame.lookVector * CBRINGamount
+		if looptpbypassfly then
+			local lpChar2 = LP.Character
+			local head = lpChar2 and lpChar2:FindFirstChild("Head")
+			local lroot2 = lpChar2 and lpChar2:FindFirstChild("HumanoidRootPart")
+			local target = gsWorkspace:FindFirstChild("rGETpartNUMBER2")
+			if head and lroot2 and target then
+				head.Anchored = false
+				lroot2.CFrame = target.CFrame
+				head.Anchored = true
 			end
 		end
-	end
-	if staring then
-		LP.Character.HumanoidRootPart.CFrame = CFrame.new(LP.Character.Torso.Position, gsPlayers[stareplr.Name].Character.Torso.Position)
-	end
-	if stopsitting then
-		LP.Character.Humanoid.Sit = false
-	end
-	if looptpbypassfly then
-		pcall(function()
-			LP.Character.Head.Anchored = false
-			LP.Character.HumanoidRootPart.CFrame = gsWorkspace.rGETpartNUMBER2.CFrame
-			LP.Character.Head.Anchored = true
-		end)
-	end
-	if loopview then
-		view(viewplr)
-	end
-	if cmdForward then
-		LP.Character.HumanoidRootPart.CFrame = LP.Character.HumanoidRootPart.CFrame + LP.Character.HumanoidRootPart.CFrame.lookVector * forwardSpeed
-	end
-	if loopviewfc then
-		pcall(function()
-			gsWorkspace.CurrentCamera.CameraSubject = gsWorkspace.rGETpartNUMBER2
-		end)
-	end
-	if spinTOhead then
-		pcall(function()
-			spinObj.Position = LP.Character.Head.Position
-		end)
-	end
-	if rideACTIVE == true then
-		LP.character.HumanoidRootPart.CFrame = ridePLAYER.Character.HumanoidRootPart.CFrame + Vector3.new(0, 3, 0)
+		if loopview then
+			view(viewplr)
+		end
+		if loopviewfc then
+			local cam = gsWorkspace.CurrentCamera
+			local target = gsWorkspace:FindFirstChild("rGETpartNUMBER2")
+			if cam and target then
+				cam.CameraSubject = target
+			end
+		end
+		if spinTOhead then
+			local lpChar3 = LP.Character
+			local head = lpChar3 and lpChar3:FindFirstChild("Head")
+			if head and typeof(spinObj) == "Instance" and spinObj.Parent then
+				spinObj.Position = head.Position
+			end
+		end
+		if rideACTIVE == true then
+			local lpChar4 = LP.Character
+			local lroot4 = lpChar4 and lpChar4:FindFirstChild("HumanoidRootPart")
+			local t = typeof(ridePLAYER) == "Instance" and ridePLAYER.Character
+			local troot4 = t and t:FindFirstChild("HumanoidRootPart")
+			if lroot4 and troot4 then
+				lroot4.CFrame = troot4.CFrame + Vector3.new(0, 3, 0)
+			end
+		end
+	end)
+	if not okLoop and type(loopErr) == "string" then
+		warn("[shattervast] loop: " .. loopErr)
 	end
 end)
 spawningatreset = false
-spawnresetpoint = LP.Character.Head.CFrame
+do
+	local lpChar = LP.Character
+	local head = lpChar and lpChar:FindFirstChild("Head")
+	spawnresetpoint = head and head.CFrame or nil
+end
 
-LPcurrenthumanoid.Died:Connect(function()
-	flying = false
-	doFREECAM = false
-	if savingtoolsloop then
-		run(commandPrefix.."savealltool")
-	end
-	if spawningatreset == true then
-		spawnresetpoint = LP.Character.Head.CFrame + Vector3.new(0, 5, 0)
-	end
-end)
-
-LP.CharacterAdded:Connect(function()
+-- Death hook re-arms on every respawn (previously it connected once to the
+-- load-time humanoid and silently stopped working after the first death).
+local humDiedConn = nil
+on(LP.CharacterAdded, function(newChar)
 	task.wait(0.2)
-	LP.Character.Humanoid.WalkSpeed = spawnWS
-	LP.Character.Humanoid.JumpPower = spawnJP
-	LP.Character.Humanoid.HipHeight = spawnHH
-	if spawningfegod then
-		FEGodmode()
+	if not newChar or not newChar.Parent then return end
+	local hum = newChar:WaitForChild("Humanoid", 5)
+	if hum then
+		hum.WalkSpeed = tonumber(spawnWS) or CurrentWalkspeed
+		hum.JumpPower = tonumber(spawnJP) or CurrentJumppower
+		hum.HipHeight = tonumber(spawnHH) or CurrentHipheight
+		if spawningfegod then
+			pcall(FEGodmode)
+		end
+		if humDiedConn then pcall(function() humDiedConn:Disconnect() end) end
+		humDiedConn = hum.Died:Connect(function()
+			flying = false
+			doFREECAM = false
+			if savingtoolsloop then
+				pcall(function() run(commandPrefix.."savealltool") end)
+			end
+			if spawningatreset == true then
+				local head = newChar and newChar:FindFirstChild("Head")
+				if head then
+					spawnresetpoint = head.CFrame + Vector3.new(0, 5, 0)
+				end
+			end
+		end)
 	end
-	if spawningpos and spawnpos ~= nil then
-		LP.Character.HumanoidRootPart.CFrame = spawnpos
+	local root = newChar and newChar:FindFirstChild("HumanoidRootPart")
+	if spawningpos and spawnpos ~= nil and root then
+		root.CFrame = spawnpos
 	end
-	if spawningatreset == true then
-		LP.Character.HumanoidRootPart.CFrame = spawnresetpoint
+	if spawningatreset == true and root and spawnresetpoint then
+		root.CFrame = spawnresetpoint
 	end
 end)
 
@@ -1649,9 +1794,13 @@ Commands.ws = function(args)
 	end
 end
 
-game:GetService("RunService").Heartbeat:Connect(function()
-	if bypassingwalkspeed then
-		LP.Character.Humanoid.WalkSpeed = bypassWalkspeed
+on(game:GetService("RunService").Heartbeat, function()
+	if bypassingwalkspeed and not stopped then
+		local char = LP.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum.WalkSpeed = tonumber(bypassWalkspeed) or 16
+		end
 	end
 end)
 
@@ -1700,13 +1849,21 @@ Commands.attach = function(args)
 		if args[1] then
 			for i,v in pairs(findSinglePlayer(args[1])) do
 				if v ~= LP then
-					LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+					LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 					task.wait(0.3)
-					LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+					LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 				end
 			end
 		end
 	end
+end
+
+-- Fly key bindings: tracked so re-running ;fly replaces the previous set and
+-- ;unfly releases them (previously every ;fly stacked another key handler).
+local flyKeyConns = {}
+function unbindFlyKeys()
+	for _, c in ipairs(flyKeyConns) do pcall(function() c:Disconnect() end) end
+	table.clear(flyKeyConns)
 end
 
 Commands.fly = function(args)
@@ -1724,7 +1881,8 @@ Commands.fly = function(args)
 		local CONTROL = {F = 0, B = 0, L = 0, R = 0}
 		local lCONTROL = {F = 0, B = 0, L = 0, R = 0}
 		local SPEED = speedget
-		
+		unbindFlyKeys()
+
 		local function fly()
 			flying = true
 			local BG = Instance.new('BodyGyro', T)
@@ -1736,42 +1894,49 @@ Commands.fly = function(args)
 			BV.maxForce = Vector3.new(9e9, 9e9, 9e9)
 			task.spawn(function()
 			repeat task.wait()
-			LP.Character.Humanoid.PlatformStand = true
+			if not BV.Parent then flying = false end -- character respawned: movers died with it
+			local flyChar = LP.Character
+			local flyHum = flyChar and flyChar:FindFirstChildOfClass("Humanoid")
+			local flyCam = workspace.CurrentCamera
+			if not flyHum or not flyCam or not BV.Parent then continue end
+			flyHum.PlatformStand = true
 			if CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0 then
 			SPEED = 50
 			elseif not (CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0) and SPEED ~= 0 then
 			SPEED = 0
 			end
 			if (CONTROL.L + CONTROL.R) ~= 0 or (CONTROL.F + CONTROL.B) ~= 0 then
-			BV.velocity = ((workspace.CurrentCamera.CFrame.lookVector * (CONTROL.F + CONTROL.B)) + ((workspace.CurrentCamera.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B) * 0.2, 0).p) - workspace.CurrentCamera.CFrame.p)) * SPEED
+			BV.velocity = ((flyCam.CFrame.lookVector * (CONTROL.F + CONTROL.B)) + ((flyCam.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B) * 0.2, 0).p) - flyCam.CFrame.p)) * SPEED
 			lCONTROL = {F = CONTROL.F, B = CONTROL.B, L = CONTROL.L, R = CONTROL.R}
 			elseif (CONTROL.L + CONTROL.R) == 0 and (CONTROL.F + CONTROL.B) == 0 and SPEED ~= 0 then
-			BV.velocity = ((workspace.CurrentCamera.CFrame.lookVector * (lCONTROL.F + lCONTROL.B)) + ((workspace.CurrentCamera.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B) * 0.2, 0).p) - workspace.CurrentCamera.CFrame.p)) * SPEED
+			BV.velocity = ((flyCam.CFrame.lookVector * (lCONTROL.F + lCONTROL.B)) + ((flyCam.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B) * 0.2, 0).p) - flyCam.CFrame.p)) * SPEED
 			else
 			BV.velocity = Vector3.new(0, 0.1, 0)
 			end
-			BG.cframe = workspace.CurrentCamera.CFrame
+			BG.cframe = flyCam.CFrame
 					until not flying
 					CONTROL = {F = 0, B = 0, L = 0, R = 0}
 					lCONTROL = {F = 0, B = 0, L = 0, R = 0}
 					SPEED = 0
 					BG:Destroy()
 					BV:Destroy()
-					LP.Character.Humanoid.PlatformStand = false
+					local endChar = LP.Character
+					local endHum = endChar and endChar:FindFirstChildOfClass("Humanoid")
+					if endHum then endHum.PlatformStand = false end
 				end)
 			end
-		Mouse.KeyDown:Connect(function(KEY)
+		table.insert(flyKeyConns, Mouse.KeyDown:Connect(function(KEY)
 			if KEY:lower() == 'w' then
 				CONTROL.F = speedfly
 			elseif KEY:lower() == 's' then
 				CONTROL.B = -speedfly
 			elseif KEY:lower() == 'a' then
-				CONTROL.L = -speedfly 
-			elseif KEY:lower() == 'd' then 
+				CONTROL.L = -speedfly
+			elseif KEY:lower() == 'd' then
 				CONTROL.R = speedfly
 			end
-		end)
-		Mouse.KeyUp:Connect(function(KEY)
+		end))
+		table.insert(flyKeyConns, Mouse.KeyUp:Connect(function(KEY)
 			if KEY:lower() == 'w' then
 				CONTROL.F = 0
 			elseif KEY:lower() == 's' then
@@ -1781,7 +1946,7 @@ Commands.fly = function(args)
 			elseif KEY:lower() == 'd' then
 				CONTROL.R = 0
 			end
-		end)
+		end))
 		fly()
 	elseif bypassMODE == true then
 		if not args[1] then
@@ -1796,9 +1961,12 @@ Commands.fly = function(args)
 end
 
 Commands.unfly = function(args)
+	unbindFlyKeys()
 	if bypassMODE == false then
 		flying = false
-		LP.Character.Humanoid.PlatformStand = false
+		local char = LP.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then hum.PlatformStand = false end
 	else
 		looptpbypassfly = false
 		run(commandPrefix.."unfreecam")
@@ -1828,9 +1996,9 @@ Commands.kill = function(args)
 						LP.Character.Humanoid:EquipTool(v)
 					end
 					local NOW = LP.Character.HumanoidRootPart.CFrame
-					LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+					LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 					task.wait(0.3)
-					LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+					LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 					local function tp(player,player2)
 					local char1,char2=player.Character,player2.Character
 					if char1 and char2 then
@@ -2042,9 +2210,9 @@ Commands.spamdelay = function(args)
 	end
 end
 task.spawn(function()
-	while task.wait(spamdelay) do
+	while not stopped and task.wait(spamdelay) do
 		if spamming then
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(spamtext, "All")
+			sendChat(spamtext, "All")
 		end
 	end
 end)
@@ -2064,7 +2232,7 @@ end
 Commands.age = function(args)
 	if args[1] then
 		for i,v in pairs(findPlayer(args[1])) do
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(v.Name.." Account Age: "..v.AccountAge.." days!", "All")
+			sendChat(v.Name.." Account Age: "..v.AccountAge.." days!", "All")
 		end
 	end
 end
@@ -2301,9 +2469,13 @@ end
 
 Commands.pmspam = function(args)
 	if args[1] then
-		local gotPlayer = ""
+		local gotPlayer = nil
 		for i,v in pairs(findPlayer(args[1])) do
 			gotPlayer = v
+		end
+		if typeof(gotPlayer) ~= "Instance" then
+			Notification("warning", "No player found to PM spam.", 5)
+			return
 		end
 		table.remove(args, 1)
 		local pmSpamMsg = table.concat(args," ")
@@ -2381,7 +2553,8 @@ end
 Commands.cfreeze = function(args)
 	if args[1] then
 		for i,v in pairs(findPlayer(args[1])) do
-			v.Character.HumanoidRootPart.Anchored = true
+			local root = v.Character and v.Character:FindFirstChild("HumanoidRootPart")
+			if root then root.Anchored = true end
 		end
 		clientSided()
 	end
@@ -2390,11 +2563,13 @@ end
 Commands.uncfreeze = function(args)
 	if args[1] then
 		for i,v in pairs(findPlayer(args[1])) do
-			v.Character.HumanoidRootPart.Anchored = false
+			local root = v.Character and v.Character:FindFirstChild("HumanoidRootPart")
+			if root then root.Anchored = false end
 		end
 	else
 		for i,all in pairs(gsPlayers:GetPlayers()) do
-			all.Character.HumanoidRootPart.Anchored = false
+			local root = all.Character and all.Character:FindFirstChild("HumanoidRootPart")
+			if root then root.Anchored = false end
 		end
 	end
 end
@@ -2539,63 +2714,120 @@ Commands.btools = function(args)
 	clientSided()
 end
 
+-- ESP: one shared Stepped loop drives every label (the old code connected a
+-- Stepped listener AND a PlayerRemoving listener per body part, which stacked
+-- with every ;esp and was never disconnected). espData is also keyed so
+-- ;unesp / unload can tear everything down even if the adornment sweep misses.
+local espData = {}
+local function destroyEspFor(plr)
+	local data = espData[plr]
+	if not data then return end
+	for _, adorn in ipairs(data.adorns) do
+		pcall(function() adorn:Destroy() end)
+	end
+	if data.head then
+		pcall(function() data.head:Destroy() end)
+	end
+	espData[plr] = nil
+end
+on(gsPlayers.PlayerRemoving, function(plr)
+	destroyEspFor(plr)
+end)
+on(game:GetService("RunService").Stepped, function()
+	if stopped or next(espData) == nil then return end
+	local okEsp, espErr = pcall(function()
+		local lchar = LP.Character
+		local lroot = lchar and lchar:FindFirstChild("HumanoidRootPart")
+		for plr, data in pairs(espData) do
+			local char = plr.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if plr.Parent == nil or not char or (hum and hum.Health <= 0) then
+				destroyEspFor(plr)
+			elseif lroot and hrp and data.label then
+				data.label.Text = plr.Name.." ("..math.floor((lroot.Position - hrp.Position).Magnitude)..")"
+			end
+		end
+	end)
+	if not okEsp and type(espErr) == "string" then
+		warn("[shattervast] esp: " .. espErr)
+	end
+end)
+
+local function destroyAllEsp()
+	for plr in pairs(espData) do
+		destroyEspFor(plr)
+	end
+	-- Sweep containers too: adornments left by older runs.
+	local lp = LP
+	local containers = { lp and lp:FindFirstChild("PlayerGui"), gsCoreGui }
+	local okHui, hui = pcall(function() if type(gethui) == "function" then return gethui() end end)
+	if okHui and typeof(hui) == "Instance" then table.insert(containers, hui) end
+	for _, parent in ipairs(containers) do
+		if parent then
+			pcall(function()
+				for _, v in ipairs(parent:GetDescendants()) do
+					if string.sub(v.Name, 1, 4) == "rGET" then
+						v:Destroy()
+					end
+				end
+			end)
+		end
+	end
+end
+
 Commands.esp = function(args)
 	if args[1] then
 		for i,v in pairs(findPlayer(args[1])) do
 			local espPlayer = v
-			for i,createESP in pairs(espPlayer.Character:GetDescendants()) do
-				if createESP:IsA("Part") or createESP:IsA("MeshPart") then
-					if createESP.Name ~= "HumanoidRootPart" and createESP.Name ~= "Handle" then
-						local current = true
+			local char = espPlayer.Character
+			if char and not espData[espPlayer] then
+				local data = { adorns = {} }
+				local head = char:FindFirstChild("Head")
+				for i,createESP in pairs(char:GetDescendants()) do
+					if createESP:IsA("BasePart") and createESP.Name ~= "HumanoidRootPart" and createESP.Name ~= "Handle" then
 						local espBOX = Instance.new("BoxHandleAdornment")
-						espBOX.Parent = game.Players.LocalPlayer.PlayerGui
 						espBOX.Name = "rGET"..espPlayer.Name
 						espBOX.Adornee = createESP
 						espBOX.AlwaysOnTop = true
 						espBOX.ZIndex = 0
 						espBOX.Size = createESP.Size
 						espBOX.Transparency = 0.3
-						local AboveHead = Instance.new("BillboardGui")
-						AboveHead.Parent = game.Players.LocalPlayer.PlayerGui
-						AboveHead.Adornee = espPlayer.Character.Head
-						AboveHead.Name = "rGET"..espPlayer.Name
-						AboveHead.Size = UDim2.new(0, 100, 0, 100)
-						AboveHead.StudsOffset = Vector3.new(0, 1, 0)
-						AboveHead.AlwaysOnTop = true
-						local Info = Instance.new("TextLabel")
-						Info.Parent = AboveHead
-						Info.BackgroundTransparency = 1
-						Info.Position = UDim2.new(0, 0, 0, 0)
-						Info.Size = UDim2.new(1, 0, 0, 40)
-						Info.TextColor3 = Color3.fromRGB(200,200,200)
-						Info.TextStrokeTransparency = 0.5
-						Info.TextSize = 15
 						if espPlayer.TeamColor == LP.TeamColor then
 							espBOX.Color = BrickColor.new("Lime green")
-							Info.TextStrokeColor3 = Color3.fromRGB(10,100,10)
 						else
 							espBOX.Color = BrickColor.new("Really red")
-							Info.TextStrokeColor3 = Color3.fromRGB(100,10,10)
 						end
-						game:GetService('RunService').Stepped:Connect(function()
-							if current and LP.Character.Humanoid and espPlayer.Character.HumanoidRootPart then
-								Info.Text = espPlayer.Name.." (".. math.floor((LP.Character.HumanoidRootPart.Position - espPlayer.Character.HumanoidRootPart.Position).magnitude)..")"
-							end
-						end)
-						espPlayer.Character.Humanoid.Died:Connect(function()
-							current = false
-							espBOX:Destroy()
-							AboveHead:Destroy()
-						end)
-						gsPlayers.PlayerRemoving:Connect(function(plr)
-							if plr == espPlayer then
-								current = false
-								espBOX:Destroy()
-								AboveHead:Destroy()
-							end
-						end)
+						local okParent = pcall(function() espBOX.Parent = game.Players.LocalPlayer.PlayerGui end)
+						if okParent then table.insert(data.adorns, espBOX) end
 					end
 				end
+				if head then
+					local AboveHead = Instance.new("BillboardGui")
+					AboveHead.Adornee = head
+					AboveHead.Name = "rGET"..espPlayer.Name
+					AboveHead.Size = UDim2.new(0, 100, 0, 40)
+					AboveHead.StudsOffset = Vector3.new(0, 1, 0)
+					AboveHead.AlwaysOnTop = true
+					local Info = Instance.new("TextLabel")
+					Info.Parent = AboveHead
+					Info.BackgroundTransparency = 1
+					Info.Size = UDim2.new(1, 0, 1, 0)
+					Info.TextColor3 = Color3.fromRGB(200,200,200)
+					Info.TextStrokeTransparency = 0.5
+					Info.TextSize = 14
+					if espPlayer.TeamColor == LP.TeamColor then
+						Info.TextStrokeColor3 = Color3.fromRGB(10,100,10)
+					else
+						Info.TextStrokeColor3 = Color3.fromRGB(100,10,10)
+					end
+					local okParent = pcall(function() AboveHead.Parent = game.Players.LocalPlayer.PlayerGui end)
+					if okParent then
+						data.head = AboveHead
+						data.label = Info
+					end
+				end
+				espData[espPlayer] = data
 			end
 		end
 		clientSided()
@@ -2604,36 +2836,31 @@ end
 
 Commands.unesp = function(args)
 	if not args[1] then
-		for i,v in pairs(gsCoreGui:GetDescendants()) do
-			if string.sub(v.Name, 1, 4) == "rGET" then
-				v:Destroy()
-			end
-		end
+		destroyAllEsp()
 	else
-		for i,v in pairs(gsCoreGui:GetDescendants()) do
-			if string.sub(v.Name, 1, 4) == "rGET" then
-				for i,a in pairs(findPlayer(args[1])) do
-					if string.sub(v.Name, 5) == a.Name then
-						v:Destroy()
-					end
-				end
-			end
+		for i,a in pairs(findPlayer(args[1])) do
+			destroyEspFor(a)
 		end
 	end
 end
 
 Commands.dice = function(args)
-	game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("You rolled a dice for ".. tostring(math.random(1, 6)), "All")
+	sendChat("You rolled a dice for ".. tostring(math.random(1, 6)), "All")
 end
 
 Commands.random = function(args)
 	if args[1] and args[2] then
-		game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Picking random number between "..args[1].." and "..args[2].."... The number is ".. tostring(math.random(args[1], args[2])), "All")
+		sendChat("Picking random number between "..args[1].." and "..args[2].."... The number is ".. tostring(math.random(args[1], args[2])), "All")
 	end
 end
 
 Commands.closegame = function(args)
-	game:Shutdown()
+	local ok, err = pcall(function()
+		game:Shutdown()
+	end)
+	if not ok then
+		Notification("warning", "Closing the game failed: "..tostring(err), 5)
+	end
 end
 
 Commands.shutdown = function(args)
@@ -2720,23 +2947,31 @@ Commands.loadalltool = function(args)
 	end
 end
 
-Mouse.KeyDown:Connect(function(key) 
-	if key == clicktpKEY and clicktpACTIVE == true then 
-		if Mouse.Target then 
-			LP.Character.HumanoidRootPart.CFrame = CFrame.new(Mouse.Hit.x, Mouse.Hit.y + 5, Mouse.Hit.z)
-		end 
+on(Mouse.KeyDown, function(key)
+	if stopped then return end
+	if key == clicktpKEY and clicktpACTIVE == true then
+		if Mouse.Target and LP.Character then
+			local root = LP.Character:FindFirstChild("HumanoidRootPart")
+			if root then
+				root.CFrame = CFrame.new(Mouse.Hit.x, Mouse.Hit.y + 5, Mouse.Hit.z)
+			end
+		end
 	end
-	if key == clickdelKEY and clickdelACTIVE == true then 
-		if Mouse.Target then 
+	if key == clickdelKEY and clickdelACTIVE == true then
+		if Mouse.Target then
 			Mouse.Target:Destroy()
-		end 
+		end
 	end
 end)
-Mouse.Button1Down:Connect(function()
+on(Mouse.Button1Down, function()
+	if stopped then return end
 	if clicktpACTIVE == true and clicktpCLICK == true then
-		if Mouse.Target then 
-			LP.Character.HumanoidRootPart.CFrame = CFrame.new(Mouse.Hit.x, Mouse.Hit.y + 5, Mouse.Hit.z)
-		end 
+		if Mouse.Target and LP.Character then
+			local root = LP.Character:FindFirstChild("HumanoidRootPart")
+			if root then
+				root.CFrame = CFrame.new(Mouse.Hit.x, Mouse.Hit.y + 5, Mouse.Hit.z)
+			end
+		end
 	end
 	if clickdelACTIVE == true and clickdelCLICK == true then
 		if Mouse.Target then
@@ -2787,18 +3022,9 @@ Commands.unclickdel = function(args)
 end
 
 Commands.oof = function(args)
-	oofing = true
-	task.spawn(function()
-		while oofing and task.wait() do
-		   for i,v in pairs(game:GetService'Players':GetPlayers()) do
-		       if v.Character ~= nil and v.Character:FindFirstChild'Head' then
-		           for _,x in pairs(v.Character.Head:GetChildren()) do
-		               if x:IsA'Sound' then x.Playing = true x.CharacterSoundEvent:FireServer(true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true) end
-		           end
-		       end
-		   end
-		end
-	end)
+	-- CharacterSoundEvent was removed from the engine, so oof spam can no
+	-- longer fire; say so instead of erroring every frame.
+	Notification("warning", "Oof spam no longer works (CharacterSoundEvent was removed by Roblox).", 6)
 end
 
 Commands.unoof = function(args)
@@ -2835,15 +3061,29 @@ Commands.stopadmin = function(args)
 	end
 end
 
+-- Freecam key bindings: same tracking pattern as fly keys.
+local fcKeyConns = {}
+local function unbindFcKeys()
+	for _, c in ipairs(fcKeyConns) do pcall(function() c:Disconnect() end) end
+	table.clear(fcKeyConns)
+end
+
 Commands.freecam = function(args)
 	for i,getFC in pairs(gsWorkspace:GetDescendants()) do
 		if getFC.Name == "rGETpartNUMBER2" then
 			getFC:Destroy()
 		end
 	end
+	unbindFcKeys()
 	local CameraPart = Instance.new("Part")
 	CameraPart.CanCollide = false
-	CameraPart.CFrame = LP.Character.Head.CFrame
+	local fcChar = LP.Character
+	local fcHead = fcChar and fcChar:FindFirstChild("Head")
+	if fcHead then
+		CameraPart.CFrame = fcHead.CFrame
+	else
+		CameraPart.CFrame = CFrame.new(0, 50, 0)
+	end
 	CameraPart.Locked = true
 	CameraPart.Transparency = 1
 	CameraPart.Size = Vector3.new(1, 1, 1)
@@ -2852,7 +3092,8 @@ Commands.freecam = function(args)
 	if bypassMODE == true then
 		loopviewfc = true
 	elseif bypassMODE == false then
-		gsWorkspace.CurrentCamera.CameraSubject = CameraPart
+		local cam = gsWorkspace.CurrentCamera
+		if cam then cam.CameraSubject = CameraPart end
 	end
 	local speedget = 1
 	local T = CameraPart
@@ -2865,7 +3106,9 @@ Commands.freecam = function(args)
 		speedfly = 1
 	end
 	local function freecamfly()
-		LP.Character.Head.Anchored = true
+		local char = LP.Character
+		local head = char and char:FindFirstChild("Head")
+		if head then head.Anchored = true end
 		doFREECAM = true
 		local BG = Instance.new('BodyGyro', T)
 		local BV = Instance.new('BodyVelocity', T)
@@ -2876,20 +3119,23 @@ Commands.freecam = function(args)
 		BV.maxForce = Vector3.new(9e9, 9e9, 9e9)
 		task.spawn(function()
 		repeat task.wait()
+		if not BV.Parent then doFREECAM = false end -- camera part destroyed elsewhere
+		local fcCam = workspace.CurrentCamera
+		if not fcCam or not BV.Parent then continue end
 		if CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0 then
 		SPEED = 50
 		elseif not (CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0) and SPEED ~= 0 then
 		SPEED = 0
 		end
 		if (CONTROL.L + CONTROL.R) ~= 0 or (CONTROL.F + CONTROL.B) ~= 0 then
-		BV.velocity = ((workspace.CurrentCamera.CFrame.lookVector * (CONTROL.F + CONTROL.B)) + ((workspace.CurrentCamera.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B) * 0.2, 0).p) - workspace.CurrentCamera.CFrame.p)) * SPEED
+		BV.velocity = ((fcCam.CFrame.lookVector * (CONTROL.F + CONTROL.B)) + ((fcCam.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B) * 0.2, 0).p) - fcCam.CFrame.p)) * SPEED
 		lCONTROL = {F = CONTROL.F, B = CONTROL.B, L = CONTROL.L, R = CONTROL.R}
 		elseif (CONTROL.L + CONTROL.R) == 0 and (CONTROL.F + CONTROL.B) == 0 and SPEED ~= 0 then
-		BV.velocity = ((workspace.CurrentCamera.CFrame.lookVector * (lCONTROL.F + lCONTROL.B)) + ((workspace.CurrentCamera.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B) * 0.2, 0).p) - workspace.CurrentCamera.CFrame.p)) * SPEED
+		BV.velocity = ((fcCam.CFrame.lookVector * (lCONTROL.F + lCONTROL.B)) + ((fcCam.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B) * 0.2, 0).p) - fcCam.CFrame.p)) * SPEED
 		else
 		BV.velocity = Vector3.new(0, 0.1, 0)
 		end
-		BG.cframe = workspace.CurrentCamera.CFrame
+		BG.cframe = fcCam.CFrame
 				until not doFREECAM
 				CONTROL = {F = 0, B = 0, L = 0, R = 0}
 				lCONTROL = {F = 0, B = 0, L = 0, R = 0}
@@ -2898,18 +3144,18 @@ Commands.freecam = function(args)
 				BV:Destroy()
 			end)
 		end
-	Mouse.KeyDown:Connect(function(KEY)
+	table.insert(fcKeyConns, Mouse.KeyDown:Connect(function(KEY)
 		if KEY:lower() == 'w' then
 			CONTROL.F = speedfly
 		elseif KEY:lower() == 's' then
 			CONTROL.B = -speedfly
 		elseif KEY:lower() == 'a' then
-			CONTROL.L = -speedfly 
-		elseif KEY:lower() == 'd' then 
+			CONTROL.L = -speedfly
+		elseif KEY:lower() == 'd' then
 			CONTROL.R = speedfly
 		end
-	end)
-	Mouse.KeyUp:Connect(function(KEY)
+	end))
+	table.insert(fcKeyConns, Mouse.KeyUp:Connect(function(KEY)
 		if KEY:lower() == 'w' then
 			CONTROL.F = 0
 		elseif KEY:lower() == 's' then
@@ -2919,7 +3165,7 @@ Commands.freecam = function(args)
 		elseif KEY:lower() == 'd' then
 			CONTROL.R = 0
 		end
-	end)
+	end))
 	freecamfly()
 end
 
@@ -2933,31 +3179,46 @@ end
 
 Commands.unfreecam = function(args)
 	doFREECAM = false
-	LP.Character.Head.Anchored = false
+	unbindFcKeys()
+	local char = LP.Character
+	local head = char and char:FindFirstChild("Head")
+	if head then head.Anchored = false end
 	view(LP)
-	if gsWorkspace.rGETpartNUMBER2 then
-		gsWorkspace.rGETpartNUMBER2:Destroy()
+	local fcPart = gsWorkspace:FindFirstChild("rGETpartNUMBER2")
+	if fcPart then
+		fcPart:Destroy()
 	end
 	loopviewfc = false
 end
 
 Commands.unfc = function(args)
 	doFREECAM = false
-	LP.Character.Head.Anchored = false
+	unbindFcKeys()
+	local char = LP.Character
+	local head = char and char:FindFirstChild("Head")
+	if head then head.Anchored = false end
 	view(LP)
-	if gsWorkspace.rGETpartNUMBER2 then
-		gsWorkspace.rGETpartNUMBER2:Destroy()
+	local fcPart = gsWorkspace:FindFirstChild("rGETpartNUMBER2")
+	if fcPart then
+		fcPart:Destroy()
 	end
 	loopviewfc = false
 end
 
 Commands.gotofc = function(args)
 	doFREECAM = false
-	LP.Character.Head.Anchored = false
+	unbindFcKeys()
+	local char = LP.Character
+	local head = char and char:FindFirstChild("Head")
+	if head then head.Anchored = false end
 	view(LP)
 	pcall(function()
-		LP.Character.HumanoidRootPart.CFrame = gsWorkspace.rGETpartNUMBER2.CFrame
-		gsWorkspace.rGETpartNUMBER2:Destroy()
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local fcPart = gsWorkspace:FindFirstChild("rGETpartNUMBER2")
+		if root and fcPart then
+			root.CFrame = fcPart.CFrame
+			fcPart:Destroy()
+		end
 	end)
 	loopviewfc = false
 end
@@ -2999,7 +3260,8 @@ Commands.hotkey = function(args)
 	end
 end
 
-Mouse.KeyDown:Connect(function(key)
+on(Mouse.KeyDown, function(key)
+	if stopped then return end
 	for i,v in pairs(hotkeys) do
 		local currentKey = string.match(v, "[%a%d]+$")
 		if string.len(currentKey) == 1 then
@@ -3111,7 +3373,10 @@ end
 Commands.os = function(args)
 	if args[1] then
 		for i,v in pairs(findPlayer(args[1])) do
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(v.Name.." is on "..v.OsPlatform, "All")
+			-- Player.OsPlatform was removed from the API; report "Unknown".
+			local osName = "Unknown"
+			pcall(function() osName = tostring(v.OsPlatform) end)
+			sendChat(v.Name.." is on "..osName, "All")
 		end
 	end
 end
@@ -3138,13 +3403,25 @@ end
 
 Commands.explorer = function(args)
 	local ok, err = pcall(function()
-		local objects = game:GetObjects("rbxassetid://418957341")
-		if not objects or not objects[1] or not objects[1].Source then
-			error("explorer asset unavailable")
+		-- The old rbxassetid payload is long gone; try a local dex.lua from the
+		-- executor workspace folder, then fetch the repo copy over HTTP.
+		if type(readfile) == "function" then
+			for _, path in ipairs({ "dex.lua", "Dex Explorer (Embedded).lua", "Dex Explorer.lua" }) do
+				local okRead, data = pcall(readfile, path)
+				if okRead and type(data) == "string" and #data > 1000 then
+					local chunk = loadstring(data)
+					if chunk and pcall(chunk) then return true end
+				end
+			end
 		end
-		local chunk = loadstring(objects[1].Source)
-		if not chunk then error("explorer failed to compile") end
-		chunk()
+		local okHttp, source = pcall(function()
+			return game:HttpGet("https://raw.githubusercontent.com/scr1ptyureishirayukimikotofujiwarasayo/robloxsakuramodmenu/main/dex.lua", true)
+		end)
+		if okHttp and type(source) == "string" and #source > 1000 then
+			local chunk = loadstring(source)
+			if chunk and pcall(chunk) then return true end
+		end
+		error("no Dex source available (asset gone, no dex.lua in workspace, no network)")
 	end)
 	if ok then
 		Notification("info", "Loaded DEX explorer!", 5)
@@ -3198,9 +3475,9 @@ Commands.void = function(args)
 		if args[1] then
 			for i,v in pairs(findSinglePlayer(args[1])) do
 				local NOW = LP.Character.HumanoidRootPart.CFrame
-				LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+				LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 				task.wait(0.3)
-				LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+				LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 				local function tp(player,player2)
 				local char1,char2=player.Character,player2.Character
 				if char1 and char2 then
@@ -3225,9 +3502,9 @@ Commands.freefall = function(args)
 		if args[1] then
 			for i,v in pairs(findSinglePlayer(args[1])) do
 				local NOW = LP.Character.HumanoidRootPart.CFrame
-				LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+				LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 				task.wait(0.3)
-				LP.Character.HumanoidRootPart.CFrame = v.Character["Left Arm"].CFrame
+				LP.Character.HumanoidRootPart.CFrame = (limbOf(v.Character, "Left Arm") or v.Character:FindFirstChild("HumanoidRootPart")).CFrame
 				task.wait(0.5)
 				LP.Character.HumanoidRootPart.CFrame = NOW
 				task.wait(0.5)
@@ -3249,16 +3526,16 @@ Commands.shiftlockon = function(args)
 end
 
 for i,needChat in pairs(gsPlayers:GetPlayers()) do
-	needChat.Chatted:Connect(function(msg)
+	on(needChat.Chatted, function(msg)
 		if copychatall then
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(msg, "All")
+			sendChat(msg)
 		end
 	end)
 end
-gsPlayers.PlayerAdded:Connect(function(plr)
-	plr.Chatted:Connect(function(msg)
+on(gsPlayers.PlayerAdded, function(plr)
+	on(plr.Chatted, function(msg)
 		if copychatall then
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(msg, "All")
+			sendChat(msg)
 		end
 	end)
 end)
@@ -3404,18 +3681,18 @@ Commands.beginbot = function(args)
 	else
 		if string.lower(tostring(args[1])) == "fling" then
 			modeFling = true
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Hello! I am Fling-Bot 5000! Say !fling [Player] to fling that player!", "All")
+			sendChat("Hello! I am Fling-Bot 5000! Say !fling [Player] to fling that player!", "All")
 		elseif string.lower(tostring(args[1])) == "compliment" then
 			modeCompliment = true
 			complimentReady = true
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Good day, I am Compliment-Bot. Say !c [Player] to give them a compliment.", "All")
+			sendChat("Good day, I am Compliment-Bot. Say !c [Player] to give them a compliment.", "All")
 		elseif string.lower(tostring(args[1])) == "move" then
 			modeMove = true
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Hi, I am movement bot. Commands you can use: !walk [Player], !bringbot, !follow [Player].", "All")
+			sendChat("Hi, I am movement bot. Commands you can use: !walk [Player], !bringbot, !follow [Player].", "All")
 		elseif string.lower(tostring(args[1])) == "info" then
 			modeInfo = true
 			infoReady = true
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("Hey, I'm Info-Bot. Commands you can use: !age [Player], !id [Player].", "All")
+			sendChat("Hey, I'm Info-Bot. Commands you can use: !age [Player], !id [Player].", "All")
 		end
 	end
 end
@@ -3451,10 +3728,10 @@ chattingerror = true
 Commands.chaterror = function(args)
 	if chattingerror then
 		chattingerror = false
-		game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(" ", "All")
-		game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(" ", "All")
+		sendChat(" ", "All")
+		sendChat(" ", "All")
 		task.wait(4)
-		game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(" ", "All")
+		sendChat(" ", "All")
 		task.wait(3)
 		chattingerror = true
 	end
@@ -3534,8 +3811,9 @@ Commands.printobj = function(args)
 	end
 end
 
-Mouse.KeyDown:Connect(function(key) 
-	if key == printobjKEY and printobjACTIVE == true then 
+on(Mouse.KeyDown, function(key)
+	if stopped then return end
+	if key == printobjKEY and printobjACTIVE == true then
 		if Mouse.Target then
 			local path = Mouse.Target:GetFullName()
 			local getPath = "game:GetService(\"Workspace\")"
@@ -3557,7 +3835,8 @@ Mouse.KeyDown:Connect(function(key)
 		end 
 	end
 end)
-Mouse.Button1Down:Connect(function()
+on(Mouse.Button1Down, function()
+	if stopped then return end
 	if printobjCLICKING == true and printobjACTIVE == true then
 		if Mouse.Target then 
 			local path = Mouse.Target:GetFullName()
@@ -3653,7 +3932,7 @@ end
 Commands.id = function(args)
 	if args[1] then
 		for i,v in pairs(findPlayer(args[1])) do
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(v.Name.." Account ID: "..v.UserId.."!", "All")
+			sendChat(v.Name.." Account ID: "..v.UserId.."!", "All")
 		end
 	end
 end
@@ -3696,6 +3975,7 @@ end
 
 savedmap = {}
 Commands.savemap = function(args)
+	table.clear(savedmap)
 	for i,v in pairs(gsWorkspace:GetChildren()) do
 		v.Archivable = true
 		if not v:IsA("Terrain") and not v:IsA("Camera") then
@@ -3777,11 +4057,15 @@ Commands.stutter = function(args)
 end
 
 task.spawn(function()
-	while task.wait(0.1) do
+	while not stopped and task.wait(0.1) do
 		if stutterON == true then
-			LP.Character.HumanoidRootPart.Anchored = false
-			task.wait(0.1)
-			LP.Character.HumanoidRootPart.Anchored = true
+			local char = LP.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if root then
+				root.Anchored = false
+				task.wait(0.1)
+				root.Anchored = true
+			end
 		end
 	end
 end)
@@ -3823,7 +4107,7 @@ end
 Commands.cmute = function(args)
 	if args[1] then
 		for i,v in pairs(findSinglePlayer(args[1])) do
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("/mute "..v.Name, "All")
+			sendChat("/mute "..v.Name, "All")
 			clientSided()
 		end
 	end
@@ -3832,7 +4116,7 @@ end
 Commands.uncmute = function(args)
 	if args[1] then
 		for i,v in pairs(findSinglePlayer(args[1])) do
-			game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer("/unmute "..v.Name, "All")
+			sendChat("/unmute "..v.Name, "All")
 		end
 	end
 end
@@ -3870,13 +4154,163 @@ end]]
 Commands.chat = function(args)
 	if args[1] then
 		local Chatmsg = table.concat(args, " ")
-		game:GetService("ReplicatedStorage").DefaultChatSystemChatEvents.SayMessageRequest:FireServer(Chatmsg, "All")
+		sendChat(Chatmsg, "All")
+	end
+end
+
+-- Aliases kept for muscle memory.
+Commands.re = Commands.reset
+Commands.unload = Commands.stopadmin
+
+fullbrightOriginal = nil
+Commands.fullbright = function(args)
+	if fullbrightOriginal == nil then
+		fullbrightOriginal = {
+			brightness = gsLighting.Brightness,
+			ambient = gsLighting.Ambient,
+			clock = gsLighting.ClockTime,
+			fogEnd = gsLighting.FogEnd,
+			fogStart = gsLighting.FogStart,
+			shadows = gsLighting.GlobalShadows,
+		}
+	end
+	gsLighting.Brightness = 1
+	gsLighting.Ambient = Color3.new(1, 1, 1)
+	gsLighting.ClockTime = 14
+	gsLighting.FogEnd = 1e10
+	gsLighting.FogStart = 0
+	gsLighting.GlobalShadows = false
+	clientSided()
+	Notification("info", "Fullbright enabled. Use "..commandPrefix.."unfullbright to restore.", 5)
+end
+Commands.unfullbright = function(args)
+	local o = fullbrightOriginal
+	if o then
+		pcall(function()
+			gsLighting.Brightness = o.brightness
+			gsLighting.Ambient = o.ambient
+			gsLighting.ClockTime = o.clock
+			gsLighting.FogEnd = o.fogEnd
+			gsLighting.FogStart = o.fogStart
+			gsLighting.GlobalShadows = o.shadows
+		end)
+		fullbrightOriginal = nil
+		clientSided()
+	end
+	Notification("info", "Lighting restored.", 4)
+end
+
+Commands.fov = function(args)
+	local cam = gsWorkspace.CurrentCamera
+	if not cam then return end
+	if args[1] then
+		local n = tonumber(args[1])
+		if n then
+			cam.FieldOfView = math.clamp(n, 1, 120)
+		end
+	else
+		cam.FieldOfView = 70
+	end
+	clientSided()
+end
+Commands.unfov = function(args)
+	local cam = gsWorkspace.CurrentCamera
+	if cam then cam.FieldOfView = 70 end
+	clientSided()
+end
+
+Commands.rejoin = function(args)
+	Notification("info", "Rejoining the server...", 3)
+	pcall(function()
+		if type(queue_on_teleport) == "function" then
+			pcall(queue_on_teleport, 'loadstring(game:HttpGet("https://raw.githubusercontent.com/scr1ptyureishirayukimikotofujiwarasayo/robloxsakuramodmenu/main/shattervast.lua"))()')
+		end
+		if game.JobId ~= "" then
+			game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+		else
+			game:GetService("TeleportService"):Teleport(game.PlaceId, LP)
+		end
+	end)
+end
+
+Commands.serverhop = function(args)
+	local requestFn = http_request or request or (syn and syn.request)
+	if not requestFn then
+		Notification("warning", "This executor has no http request function; serverhop unavailable.", 6)
+		return
+	end
+	Notification("info", "Looking for another server...", 3)
+	task.spawn(function()
+		local ok, resp = pcall(requestFn, {
+			Url = "https://games.roblox.com/v1/games/"..game.PlaceId.."/servers/Public?sortOrder=Asc&limit=100",
+			Method = "GET",
+		})
+		local body = nil
+		if ok and resp then
+			body = if type(resp) == "table" then (resp.Body or resp.body) else nil
+		end
+		if type(body) ~= "string" then
+			Notification("warning", "Could not fetch the server list.", 5)
+			return
+		end
+		local okDecode, decoded = pcall(function() return gsHttp:JSONDecode(body) end)
+		local servers = okDecode and decoded and decoded.data
+		if type(servers) ~= "table" then
+			Notification("warning", "Could not parse the server list.", 5)
+			return
+		end
+		local candidates = {}
+		for _, s in ipairs(servers) do
+			if s.id and s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers then
+				table.insert(candidates, s.id)
+			end
+		end
+		if #candidates == 0 then
+			Notification("warning", "No other servers with room were found.", 5)
+			return
+		end
+		local target = candidates[math.random(1, #candidates)]
+		pcall(function()
+			if type(queue_on_teleport) == "function" then
+				pcall(queue_on_teleport, 'loadstring(game:HttpGet("https://raw.githubusercontent.com/scr1ptyureishirayukimikotofujiwarasayo/robloxsakuramodmenu/main/shattervast.lua"))()')
+			end
+			game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, target, LP)
+		end)
+	end)
+end
+
+antiafkConn = nil
+Commands.antiafk = function(args)
+	if antiafkConn then
+		Notification("info", "Anti-AFK is already on. Use "..commandPrefix.."unantiafk to disable.", 4)
+		return
+	end
+	local okVu, vu = pcall(game.GetService, game, "VirtualUser")
+	if not okVu or not vu then
+		Notification("warning", "VirtualUser is unavailable on this executor.", 6)
+		return
+	end
+	antiafkConn = on(LP.Idled, function()
+		pcall(function()
+			vu:CaptureController()
+			vu:ClickButton2(Vector2.new())
+		end)
+	end)
+	Notification("info", "Anti-AFK enabled. Use "..commandPrefix.."unantiafk to disable.", 5)
+end
+Commands.unantiafk = function(args)
+	if antiafkConn then
+		pcall(function() antiafkConn:Disconnect() end)
+		antiafkConn = nil
+		Notification("info", "Anti-AFK disabled.", 4)
 	end
 end
 
 -- findPlayer function (ALL, OTHERS, ME, NOOBS, VETERANS, OLDVETERANS, FRIENDS, NOFRIENDS, DEFAULT, RANDOM, SAMETEAM, NOTEAM, OTHERTEAM, TEAMname)
 function findPlayer(plr)
     local players = {}
+    plr = tostring(plr or "")
+    if plr == "" then return players end
     local find = plr:lower()
 	local getAllNames = getmultipleplayers(find)
 	for i,mplr in pairs(getAllNames) do
@@ -3924,13 +4358,14 @@ function findPlayer(plr)
 		end
 	elseif mplr == "default" then
 		for i,v in pairs(gsPlayers:GetPlayers()) do
-			if v.Character:FindFirstChild("Pal Hair") or v.Character:FindFirstChild("Kate Hair") then
+			if v.Character and (v.Character:FindFirstChild("Pal Hair") or v.Character:FindFirstChild("Kate Hair")) then
 				table.insert(players,v)
 			end
 		end
 	elseif mplr == "random" then
-		for i,v in pairs(gsPlayers:GetPlayers()) do
-			table.insert(players,v[math.random(1, #v)])
+		local everyone = gsPlayers:GetPlayers()
+		if #everyone > 0 then
+			table.insert(players, everyone[math.random(1, #everyone)])
 		end
 	elseif mplr == "sameteam" then
 		for i,v in pairs(gsPlayers:GetPlayers()) do
@@ -3962,10 +4397,23 @@ function findPlayer(plr)
 				end
 			end	
 	    else
+			local matched = {}
 			for i,v in pairs(gsPlayers:GetPlayers()) do
 	            if string.lower(v.Name):sub(1, #mplr) == string.lower(mplr) then
-	                table.insert(players,v)
+					matched[v] = true
+					table.insert(players,v)
 	            end
+			end
+			if next(matched) == nil then
+				-- Fall back to display names (client-visible names) when no
+				-- username matches; guard against duplicates.
+				for i,v in pairs(gsPlayers:GetPlayers()) do
+					local dn = string.lower(tostring(v.DisplayName))
+					if dn:sub(1, #mplr) == mplr and not matched[v] then
+						matched[v] = true
+						table.insert(players,v)
+					end
+				end
 			end
 	    end
 	end
@@ -3981,14 +4429,37 @@ function getmultipleplayers(plr)
 end
 function findSinglePlayer(plr)
     local players = {}
-    local find = plr:lower()
+    plr = tostring(plr or "")
+	local find = plr:lower()
 	if find == "me" then
 		table.insert(players,LP)
-	else
-		for i,v in pairs(gsPlayers:GetPlayers()) do
-	        if string.lower(v.Name):sub(1, #find) == string.lower(find) then
+	elseif find ~= "" then
+		local everyone = gsPlayers:GetPlayers()
+		for i,v in pairs(everyone) do
+	        if string.lower(v.Name) == find then
 	            table.insert(players,v)
 	        end
+		end
+		if #players == 0 then
+			for i,v in pairs(everyone) do
+				if string.lower(tostring(v.DisplayName)) == find then
+					table.insert(players,v)
+				end
+			end
+		end
+		if #players == 0 then
+			for i,v in pairs(everyone) do
+				if string.sub(string.lower(v.Name), 1, #find) == find then
+					table.insert(players,v)
+				end
+			end
+		end
+		if #players == 0 then
+			for i,v in pairs(everyone) do
+				if string.sub(string.lower(tostring(v.DisplayName)), 1, #find) == find then
+					table.insert(players,v)
+				end
+			end
 		end
 	end
 	local oneplayer = {}
@@ -4067,11 +4538,18 @@ if getrawmetatable then
 					for i = 1,#args do
 						arguments[i] = args[i]
 					end
-					local getScript = getfenv(2).script
+					-- getfenv(2) throws on some executors/callers; a failure here
+					-- used to break every remote call on the client.
+					local okScript, callerScript = pcall(function()
+						return getfenv(2).script
+					end)
+					local getScript = okScript and callerScript or "??? (Not Found) ???"
 					if getScript == nil then
 						getScript = "??? (Not Found) ???"
 					end
-					warn("<> <> <> A "..out.ClassName.." has been fired! How to fire:\ngame."..out:GetFullName()..":"..Method.."("..formatargs(arguments)..")\n\nFired from script: ".. tostring(getScript:GetFullName()))
+					pcall(function()
+						warn("<> <> <> A "..out.ClassName.." has been fired! How to fire:\ngame."..out:GetFullName()..":"..Method.."("..formatargs(arguments)..")\n\nFired from script: ".. tostring(typeof(getScript) == "Instance" and getScript:GetFullName() or getScript))
+					end)
 				end
 			end
 		end
@@ -4109,28 +4587,63 @@ do
 		spammingpm = false
 		spinning = false
 		copychatACTIVE = false
+		copychatall = false
 		loopview = false
 		loopviewfc = false
 		cmdForward = false
 		rideACTIVE = false
 		oofing = false
 		stutterON = false
-		restoreInvisParts()
-		restoreFog()
+		bypassingwalkspeed = false
+		walkto = false
+		-- Release fly/freecam key bindings.
+		pcall(unbindFlyKeys)
+		pcall(unbindFcKeys)
+		-- Tear down ESP adornments.
+		pcall(destroyAllEsp)
+		-- Restore world/lighting snapshots.
+		pcall(restoreInvisParts)
+		pcall(restoreFog)
+		local o = fullbrightOriginal
+		if o then
+			pcall(function()
+				gsLighting.Brightness = o.brightness
+				gsLighting.Ambient = o.ambient
+				gsLighting.ClockTime = o.clock
+				gsLighting.FogEnd = o.fogEnd
+				gsLighting.FogStart = o.fogStart
+				gsLighting.GlobalShadows = o.shadows
+			end)
+			fullbrightOriginal = nil
+		end
+		if antiafkConn then
+			pcall(function() antiafkConn:Disconnect() end)
+			antiafkConn = nil
+		end
+		-- Disconnect every tracked listener (loops, hotkeys, chat hooks, ...).
+		for _, conn in ipairs(shatterConnections) do
+			pcall(function() conn:Disconnect() end)
+		end
+		table.clear(shatterConnections)
 		if type(env.ShatterVastRestoreNamecall) == "function" then
 			pcall(env.ShatterVastRestoreNamecall)
 		end
 		local parentGui = LP and LP:FindFirstChild("PlayerGui")
+		local huiParents = {gsCoreGui, parentGui}
+		pcall(function()
+			if type(gethui) == "function" then table.insert(huiParents, gethui()) end
+		end)
 		for _, guiName in ipairs({"CommandBar", "CMDS_GUI_V2", "ChatLogsv2", "Notification", "Intro", "InfoGUIv2"}) do
-			for _, parent in ipairs({gsCoreGui, parentGui}) do
+			for _, parent in ipairs(huiParents) do
 				if parent then
 					local g = parent:FindFirstChild(guiName)
 					if g then pcall(function() g:Destroy() end) end
 				end
 			end
 		end
-		if gsWorkspace:FindFirstChild("rGETpartNUMBER2") then
-			pcall(function() gsWorkspace.rGETpartNUMBER2:Destroy() end)
+		local fcPart = gsWorkspace:FindFirstChild("rGETpartNUMBER2")
+		if fcPart then
+			pcall(function() fcPart:Destroy() end)
 		end
 	end
 end
