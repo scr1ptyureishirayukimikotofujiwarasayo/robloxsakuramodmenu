@@ -1,6 +1,6 @@
 --!strict
 -- features/dex.lua
--- Toggleable, self-contained Dex explorer (0.8.1).
+-- Toggleable, self-contained Dex explorer (0.8.2).
 --
 -- History/rationale:
 --   * 0.7.1 loaded an embedded Dex 2.x payload from dex.lua. That payload
@@ -14,6 +14,8 @@
 --     real EnumType resolution, full-fidelity editing, selection by Instance,
 --     focused-editor/scroll preservation, per-type editability, row caps,
 --     getproperties map/list handling, search fixes and malformed-handle isOpen.
+--   * 0.8.2 fixes the live startup crash caused by Theme.stroke being a helper
+--     function that overwrote the similarly named Color3 theme value.
 --
 -- Ownership rules (kept from 0.7.1):
 --   * Never sweep generic names like "Window", "Context", "MainMenu" or "Intro".

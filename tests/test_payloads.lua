@@ -1,5 +1,5 @@
 -- tests/test_payloads.lua
--- Payload/lifecycle regressions. Dex has been native since 0.8.0 and is 0.8.1; it keeps the
+-- Payload/lifecycle regressions. Dex has been native since 0.8.0 and is 0.8.2; it keeps the
 -- 0.7.1 ownership contract: only attributed GUIs are destroyed, foreign generic
 -- names survive, a failed build clears its toggle, and toggling off is clean.
 -- Reviz / ShatterVast still use their reviewed remote payload managers.
@@ -97,6 +97,35 @@ for _, name in {
 		M.services[name] = service
 	end
 end
+
+M.test("typed mock rejects functions on Color3 properties", function()
+	local label = M.Instance.new("TextLabel")
+	local okBackground, backgroundError = pcall(function()
+		label.BackgroundColor3 = function() end
+	end)
+	assert(not okBackground, "function BackgroundColor3 was accepted")
+	assert(string.find(tostring(backgroundError), "Color3 expected, got function", 1, true), tostring(backgroundError))
+
+	local okText, textError = pcall(function()
+		label.TextColor3 = function() end
+	end)
+	assert(not okText and string.find(tostring(textError), "Color3 expected, got function", 1, true), tostring(textError))
+
+	local stroke = M.Instance.new("UIStroke")
+	local okStroke, strokeError = pcall(function()
+		stroke.Color = function() end
+	end)
+	assert(not okStroke and string.find(tostring(strokeError), "Color3 expected, got function", 1, true), tostring(strokeError))
+	assert(pcall(function()
+		stroke.Color = M.Color3.fromRGB(255, 150, 190)
+	end), "valid Color3 was rejected")
+end)
+
+M.test("theme keeps the stroke helper separate from strokeColor", function()
+	assert(type(ModMenu.Theme.stroke) == "function", "Theme.stroke must remain the helper")
+	assert(M.typeof(ModMenu.Theme.strokeColor) == "Color3", "Theme.strokeColor must be a Color3")
+	assert(M.typeof(ModMenu.Theme.stroke) ~= "Color3", "Theme.stroke must not be a Color3")
+end)
 
 M.test("dex opens a native full explorer and owns only its tagged GUI", function()
 	Actions.setToggle("utility.dex", true)

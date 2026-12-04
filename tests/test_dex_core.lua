@@ -1,5 +1,5 @@
 -- tests/test_dex_core.lua
--- Offline model tests for the 0.8.1 explorer: service discovery (including
+-- Offline model tests for the 0.8.2 explorer: service discovery (including
 -- later services), tree population, expansion, search filters, selection ->
 -- properties, property filtering, safe editing and icon/path helpers.
 local H = require("./harness")

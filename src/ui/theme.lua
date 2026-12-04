@@ -13,7 +13,9 @@ ModMenu.Theme = {
 	surface = Color3.fromRGB(53, 44, 62),
 	surfaceHover = Color3.fromRGB(68, 56, 80),
 	surfaceDown = Color3.fromRGB(45, 37, 53),
-	stroke = Color3.fromRGB(255, 150, 190),
+	-- Colour value; the `stroke` helper below is a function and must not share
+	-- this key (assigning the helper into Color3 properties crashes live UIs).
+	strokeColor = Color3.fromRGB(255, 150, 190),
 	text = Color3.fromRGB(255, 248, 251),
 	textPrimary = Color3.fromRGB(255, 248, 251),
 	textSecondary = Color3.fromRGB(216, 200, 222),

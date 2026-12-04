@@ -1,8 +1,23 @@
-# Dex Explorer 0.8.1
+# Dex Explorer 0.8.2
 
-The 0.8.1 Dex integration is a self-contained explorer. It does not download a
+The 0.8.2 Dex integration is a self-contained explorer. It does not download a
 payload, does not fetch the Roblox API dump, and does not parse ReflectionMetadata
 at runtime.
+
+## 0.8.2 live startup hotfix
+
+`ModMenu.Theme` originally held `stroke = Color3.fromRGB(255, 150, 190)` and then
+`ModMenu.Theme.stroke = stroke` replaced that key with the UIStroke helper
+function (`src/ui/theme.lua`). `dex_ui.lua` still used `Theme.stroke` as the
+colour for `UIStroke.Color`, `TextColor3` and `ScrollBarImageColor3`, so the live
+client raised:
+
+`Unable to assign property Color. Color3 expected, got function`
+
+The colour is now `Theme.strokeColor`; `Theme.stroke` remains the helper. All
+Dex colour references were updated. The bundle mock now validates common GUI
+property types, including Color3, and regression tests assert that a function is
+rejected for `BackgroundColor3`, `TextColor3` and `UIStroke.Color`.
 
 ## 0.8.1 review fixes
 
@@ -80,7 +95,7 @@ Primary reference inspected read-only:
   downloads or its broader executor surface.
 
 The root `dex.lua` file is kept only as the reviewed legacy payload for
-comparison; the 0.8.1 loader never fetches or runs it. Legacy file SHA-256:
+comparison; the 0.8.2 loader never fetches or runs it. Legacy file SHA-256:
 `29BD7BFF4E11623CE5EE8A13E6D7E83A0D8056E1558CE402CFAFD7FC89D59284`.
 Its embedded `Main.Version` is `Beta 1.0.0` and its module source points at
 `peyton2465/Dex`.

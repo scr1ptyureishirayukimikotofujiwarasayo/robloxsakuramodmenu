@@ -1,7 +1,7 @@
 --!strict
 -- core/state.luau
 ModMenu = ModMenu or {}
-ModMenu.Version = "0.8.1"
+ModMenu.Version = "0.8.2"
 
 ModMenu.State = {
 	settings = {

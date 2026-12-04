@@ -1,6 +1,6 @@
 --!strict
 -- features/dex_core.lua
--- Pure model/helper layer for the 0.8.1 Sakura Dex explorer.
+-- Pure model/helper layer for the 0.8.2 Sakura Dex explorer.
 --
 -- The old payload (root dex.lua) was an embedded Dex 2.x build. It fetched
 -- /version-API-Dump.json and ReflectionMetadata.xml at runtime, so Properties

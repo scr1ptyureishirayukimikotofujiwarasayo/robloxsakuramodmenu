@@ -1,6 +1,6 @@
 --!strict
 -- features/dex_ui.lua
--- Self-contained Dex explorer window (0.8.1).
+-- Self-contained Dex explorer window (0.8.2).
 --
 -- Visual/interaction reference: Dex++ 3.0 by Chillz (local reference file:
 -- dex++/out.lua). No Dex++ code is fetched or executed at build/test time and
@@ -203,7 +203,7 @@ function UI.mount(options: any?): any
 	end
 	pcall(function()
 		gui:SetAttribute("ModMenuDexOwned", true)
-		gui:SetAttribute("ModMenuDexVersion", tostring(ModMenu.Version or "0.8.1"))
+		gui:SetAttribute("ModMenuDexVersion", tostring(ModMenu.Version or "0.8.2"))
 	end)
 
 	local root = make("Frame", {
@@ -216,7 +216,7 @@ function UI.mount(options: any?): any
 		ClipsDescendants = true,
 	}, gui)
 	addCorner(root, 12)
-	addStroke(root, Theme.stroke, 1)
+	addStroke(root, Theme.strokeColor, 1)
 
 	local titleBar = make("Frame", {
 		Name = "TitleBar",
@@ -235,7 +235,7 @@ function UI.mount(options: any?): any
 	})
 	local subtitle = label(titleBar, {
 		Name = "Subtitle",
-		Text = "Sakura v" .. tostring(ModMenu.Version or "0.8.1") .. "  ·  Dex++-inspired",
+		Text = "Sakura v" .. tostring(ModMenu.Version or "0.8.2") .. "  ·  Dex++-inspired",
 		TextSize = 11,
 		TextColor3 = Theme.muted,
 		Position = UDim2.new(0, 150, 0, 0),
@@ -294,7 +294,7 @@ function UI.mount(options: any?): any
 		Name = "ExplorerHeader",
 		Text = "EXPLORER",
 		TextSize = 11,
-		TextColor3 = Theme.stroke,
+		TextColor3 = Theme.strokeColor,
 		Position = UDim2.new(0, 10, 0, 2),
 		Size = UDim2.new(1, -20, 0, 18),
 	})
@@ -305,7 +305,7 @@ function UI.mount(options: any?): any
 		BorderSizePixel = 0,
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		ScrollBarThickness = 4,
-		ScrollBarImageColor3 = Theme.stroke,
+		ScrollBarImageColor3 = Theme.strokeColor,
 		Position = UDim2.new(0, 0, 0, 20),
 		Size = UDim2.new(1, 0, 1, -20),
 		ClipsDescendants = true,
@@ -326,7 +326,7 @@ function UI.mount(options: any?): any
 		Name = "PropertiesHeader",
 		Text = "PROPERTIES",
 		TextSize = 11,
-		TextColor3 = Theme.stroke,
+		TextColor3 = Theme.strokeColor,
 		Position = UDim2.new(0, 10, 0, 2),
 		Size = UDim2.new(1, -20, 0, 18),
 	})
@@ -355,7 +355,7 @@ function UI.mount(options: any?): any
 		BorderSizePixel = 0,
 		CanvasSize = UDim2.new(0, 0, 0, 0),
 		ScrollBarThickness = 4,
-		ScrollBarImageColor3 = Theme.stroke,
+		ScrollBarImageColor3 = Theme.strokeColor,
 		Position = UDim2.new(0, 0, 0, 62),
 		Size = UDim2.new(1, 0, 1, -62),
 		ClipsDescendants = true,
@@ -539,7 +539,7 @@ function UI.mount(options: any?): any
 				label(header, {
 					Text = string.upper(prop.Category),
 					TextSize = 10,
-					TextColor3 = Theme.stroke,
+					TextColor3 = Theme.strokeColor,
 					Position = UDim2.new(0, 10, 0, 0),
 					Size = UDim2.new(1, -20, 1, 0),
 				})
@@ -732,7 +732,7 @@ function UI.mount(options: any?): any
 			local name = label(row, {
 				Name = "Name",
 				Text = tostring(object.Name or ""),
-				TextColor3 = if info.Matched then Theme.stroke else Theme.text,
+				TextColor3 = if info.Matched then Theme.strokeColor else Theme.text,
 				TextSize = 12,
 				TextTruncate = Enum.TextTruncate.AtEnd,
 				Position = UDim2.new(0, 38 + indent, 0, 0),

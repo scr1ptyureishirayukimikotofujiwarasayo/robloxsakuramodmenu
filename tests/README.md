@@ -33,13 +33,15 @@ not a string), rotation-aware `CFrame`, `Color3`/`Vector2`/`Vector3`/`UDim2`/
 `BrickColor`/`NumberRange`/`Rect`, bounded `task.defer`/`task.delay` queues, a
 fake `UserInputService` signal and notification capture.
 `tests/roblox_mock.lua` is the richer bundle mock: parented Instances with
-attributes and property/child/descendant signals, base-class-aware `IsA`, a real
-character + Humanoid + root part, PlayerGui/CoreGui, `Workspace` parts and
-Terrain, a controllable `HttpGet`, bounded timers, and swappable fake payloads
-for Reviz/ShatterVast. Dex is native and tested through the real bundle.
-`tests/json.lua` is a small encoder/decoder for the config round-trip.
+attributes and property/child/descendant signals, base-class-aware `IsA`, strict
+typing for common GUI properties (Color3, string/boolean/number/EnumItem,
+Vector2/UDim2/UDim/CFrame/Vector3), a real character + Humanoid + root part,
+PlayerGui/CoreGui, `Workspace` parts and Terrain, a controllable `HttpGet`,
+bounded timers, and swappable fake payloads for Reviz/ShatterVast. Dex is native
+and tested through the real bundle. `tests/json.lua` is a small encoder/decoder
+for the config round-trip.
 
-Coverage (127 checks):
+Coverage (129 checks):
 
 - `test_commands.lua` – tokenizer (quotes/escapes), `&&` chaining, case/alias
   lookup, typed argument validation, unknown-command suggestions, failure
@@ -63,7 +65,7 @@ Coverage (127 checks):
   keybind normalisation collisions, current-place waypoint cap priority.
 - `test_loader.lua` (0.7.1) – module-aware fetch failure for an optional
   module, and clean abort on a core module failure.
-- `test_dex_core.lua` (0.8.1) – service discovery including later/dynamic
+- `test_dex_core.lua` (0.8.2) – service discovery including later/dynamic
   services, lazy tree population, expand/collapse, selection -> properties,
   property filtering, every documented search mode (`/isa` base classes,
   `/remotes`, `/bindables`, `/scripts`, `/services`, `/players`, `/rad`,
@@ -71,7 +73,8 @@ Coverage (127 checks):
   caps, live-shaped enum resolution, constructor/display round trips,
   long/escaped strings, CFrame rotation preservation, per-type editability,
   map/list/empty `getproperties` merging, and cached `/rad` root reads.
-- `test_payloads.lua` (0.8.1) – the native Dex window opens, exposes later
+- `test_payloads.lua` (0.8.2) – typed-mock Color3 rejection, theme
+  stroke-helper/colour separation, the native Dex window opens, exposes later
   services, selects/edits properties, searches, reopens without stacking,
   preserves selection by Instance identity across refresh, preserves a focused
   editor and Properties scroll position during auto refresh, filters its own

@@ -133,6 +133,199 @@ local function collectSubtree(node, out)
 	return out
 end
 
+-- Strict property typing for the mock. The real client raises
+-- "Unable to assign property X. Color3 expected, got function" (and similar)
+-- while a permissive mock silently accepts any value. These rules cover the
+-- GUI/theme surface used by the menu and the native Dex explorer.
+local COLOR3_PROPERTIES = {
+	BackgroundColor3 = true,
+	BorderColor3 = true,
+	TextColor3 = true,
+	TextStrokeColor3 = true,
+	PlaceholderColor3 = true,
+	ImageColor3 = true,
+	ScrollBarImageColor3 = true,
+	SelectionColor3 = true,
+}
+local STRING_PROPERTIES = {
+	Name = true,
+	Text = true,
+	PlaceholderText = true,
+	DisplayName = true,
+	Image = true,
+	Texture = true,
+	TextureID = true,
+	TextureId = true,
+	MeshId = true,
+	SoundId = true,
+	ToolTip = true,
+	ActionText = true,
+	ObjectText = true,
+}
+local BOOLEAN_PROPERTIES = {
+	Visible = true,
+	Enabled = true,
+	ClipsDescendants = true,
+	AutoButtonColor = true,
+	ClearTextOnFocus = true,
+	MultiLine = true,
+	IgnoreGuiInset = true,
+	ResetOnSpawn = true,
+	Selectable = true,
+	RichText = true,
+	TextWrapped = true,
+	TextScaled = true,
+	Active = true,
+	Modal = true,
+	TextEditable = true,
+	CanCollide = true,
+	Anchored = true,
+	CanQuery = true,
+	CanTouch = true,
+	CastShadow = true,
+	Massless = true,
+	Locked = true,
+	UseJumpPower = true,
+	PlatformStand = true,
+	AutoRotate = true,
+	AutoJumpEnabled = true,
+	Sit = true,
+	GlobalShadows = true,
+}
+local NUMBER_PROPERTIES = {
+	DisplayOrder = true,
+	TextSize = true,
+	BorderSizePixel = true,
+	BackgroundTransparency = true,
+	Transparency = true,
+	TextTransparency = true,
+	TextStrokeTransparency = true,
+	ImageTransparency = true,
+	ScrollBarThickness = true,
+	Thickness = true,
+	LayoutOrder = true,
+	ZIndex = true,
+	Rotation = true,
+	Reflectance = true,
+	Volume = true,
+	Pitch = true,
+	PlaybackSpeed = true,
+	TimePosition = true,
+	Rate = true,
+	Lifetime = true,
+	Speed = true,
+	FieldOfView = true,
+	Brightness = true,
+	ClockTime = true,
+	FogEnd = true,
+	FogStart = true,
+	ExposureCompensation = true,
+	Health = true,
+	MaxHealth = true,
+	WalkSpeed = true,
+	JumpPower = true,
+	JumpHeight = true,
+	HipHeight = true,
+	Gravity = true,
+	Scale = true,
+	LineHeight = true,
+	AccountAge = true,
+	UserId = true,
+}
+local ENUM_PROPERTIES = {
+	Font = true,
+	TextXAlignment = true,
+	TextYAlignment = true,
+	TextTruncate = true,
+	ZIndexBehavior = true,
+	EasingStyle = true,
+	EasingDirection = true,
+	Material = true,
+	ScaleType = true,
+	QualityLevel = true,
+	RaycastFilterType = true,
+	AutomaticSize = true,
+	SortOrder = true,
+	HumanoidStateType = true,
+	ActuatorRelativeTo = true,
+	FillDirection = true,
+	HorizontalAlignment = true,
+	VerticalAlignment = true,
+}
+local VECTOR2_PROPERTIES = {
+	AnchorPoint = true,
+	CanvasPosition = true,
+	ImageRectOffset = true,
+	ImageRectSize = true,
+}
+local UDIM2_PROPERTIES = {
+	CanvasSize = true,
+}
+local UDIM_PROPERTIES = {
+	CornerRadius = true,
+	Padding = true,
+	PaddingLeft = true,
+	PaddingRight = true,
+	PaddingTop = true,
+	PaddingBottom = true,
+}
+
+local function expectedPropertyType(class, key)
+	if COLOR3_PROPERTIES[key] then
+		return "Color3"
+	elseif key == "Color" then
+		-- UIGradient.Color is a ColorSequence; everything else with Color in
+		-- this mock (BasePart, UIStroke, ...) is a Color3.
+		if class == "UIGradient" then
+			return nil
+		end
+		return "Color3"
+	elseif STRING_PROPERTIES[key] then
+		return "string"
+	elseif BOOLEAN_PROPERTIES[key] then
+		return "boolean"
+	elseif NUMBER_PROPERTIES[key] then
+		return "number"
+	elseif ENUM_PROPERTIES[key] then
+		return "EnumItem"
+	elseif VECTOR2_PROPERTIES[key] then
+		return "Vector2"
+	elseif UDIM2_PROPERTIES[key] then
+		return "UDim2"
+	elseif UDIM_PROPERTIES[key] then
+		return "UDim"
+	elseif key == "CFrame" or key == "WorldPivot" or key == "Focus" then
+		return "CFrame"
+	elseif key == "AssemblyLinearVelocity" or key == "AssemblyAngularVelocity" or key == "Velocity" or key == "MaxForce" or key == "Orientation" then
+		return "Vector3"
+	elseif key == "Position" or key == "Size" then
+		if GUI_CLASSES[class] then
+			return "UDim2"
+		elseif PART_CLASSES[class] or class == "Attachment" or class == "BodyPosition" or class == "BodyVelocity" then
+			return "Vector3"
+		end
+	end
+	return nil
+end
+
+local function validateProperty(instance, key, value)
+	if value == nil then
+		return
+	end
+	local expected = expectedPropertyType(instance.ClassName, key)
+	if expected ~= nil then
+		local actual = typeof(value)
+		if actual ~= expected then
+			error(string.format(
+				"Unable to assign property %s. %s expected, got %s",
+				tostring(key),
+				expected,
+				actual
+			), 3)
+		end
+	end
+end
+
 local function signalOf(instance, name)
 	local signalValue = instance[name]
 	if signalValue and signalValue.handlers then
@@ -456,6 +649,7 @@ local function newInstance(className)
 				end
 				return
 			end
+			validateProperty(self, key, value)
 			rawset(self, key, value)
 		end,
 	})

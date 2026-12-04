@@ -1,4 +1,4 @@
-# Mod Menu 0.8.1
+# Mod Menu 0.8.2
 
 Client-side Roblox mod menu generated from the supplied source files.
 
@@ -9,7 +9,7 @@ Client-side Roblox mod menu generated from the supplied source files.
 - `build.py` - concatenates `src/*.lua` into the bundle (`python build.py [version]`).
 - `loader.lua` - fetches and runs each module from this repository.
 - `tests/` - offline Luau tests (`python tests/run_tests.py --luau <path>`).
-- `docs/` - usage notes; `docs/DEX.md` covers the 0.8.1 explorer and its local
+- `docs/` - usage notes; `docs/DEX.md` covers the 0.8.2 explorer and its local
   Dex++ reference/provenance.
 
 ## Usage
@@ -85,7 +85,7 @@ the keyboard, and the visible `>_` button is the fallback.
   `Block Hats`, View Player, Unview, Reset Movement.
 - **Protection** - `Anti-Fling` and `Anti-Teleport`, plus `Player Guard` (AFK proximity
   escape; see Notes).
-- **Utility** - Dex Explorer (native 0.8.1 tree/Properties/search), SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
+- **Utility** - Dex Explorer (native 0.8.2 tree/Properties/search), SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
   Restore Workspace, Click Delete (reversible), Lock Workspace, Tool Grabber, Tool Reach,
   `Interactions` and diagnostics (`FE Check`, `Player Info`).
 - **Settings** - Open Key, Hide Other GUIs, Background Image on/off and brightness,
@@ -126,7 +126,7 @@ the keyboard, and the visible `>_` button is the fallback.
   image) uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change
   that single value instead of editing each feature file. Dex is self-contained since 0.8.0.
   No Roblox upload is needed on Real.
-- **Dex Explorer (0.8.1):** the old remote Dex 2.x payload is no longer loaded. The native
+- **Dex Explorer (0.8.2):** the old remote Dex 2.x payload is no longer loaded. The native
   explorer discovers services from the reference order plus the live DataModel, lazily populates
   the tree, supports search (`/isa`, `/remotes`, `/rad`, `/class`, `/name`, ...), selection,
   expand/collapse/refresh and a filterable Properties pane. Properties uses executor
@@ -204,6 +204,23 @@ the keyboard, and the visible `>_` button is the fallback.
   enable only one at a time.
 - Effects are client-local unless the game deliberately exposes server behavior.
 - Server-authoritative values cannot be permanently changed from the client.
+
+## What's new in 0.8.2
+
+Live Dex startup hotfix; all 96 commands are preserved.
+
+- **Root cause:** `ModMenu.Theme.stroke` was defined as a Color3 in the theme
+  table and then overwritten by the `stroke()` helper function. Dex passed that
+  function as the colour for `UIStroke.Color`/`TextColor3`, producing
+  `Unable to assign property Color. Color3 expected, got function`.
+- **Fix:** the colour is now `ModMenu.Theme.strokeColor`; the `Theme.stroke`
+  helper name is unchanged for the rest of the UI. All Dex colour references use
+  `strokeColor`.
+- **Coverage:** the bundle mock now enforces GUI property types (Color3,
+  string/boolean/number/EnumItem, Vector2/UDim2/UDim/CFrame/Vector3). Tests
+  reject functions assigned to Color3 fields and assert the helper/colour split.
+- **Tests:** 129 focused checks + 96-command smoke + Luau compile. Version
+  0.8.2 everywhere.
 
 ## What's new in 0.8.1
 

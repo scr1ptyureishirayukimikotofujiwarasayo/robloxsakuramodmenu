@@ -1,4 +1,4 @@
-# Mod Menu 0.8.1
+# Mod Menu 0.8.2
 
 Client-side Roblox mod menu generated from the supplied source files.
 
@@ -9,7 +9,7 @@ Client-side Roblox mod menu generated from the supplied source files.
 - `build.py` - rebuilds the bundle from `src/*.lua` (`python build.py [version]`).
 - `loader.lua` - fetches and runs each module from this repository.
 - `tests/` - offline Luau tests for the command/config/actions/keybind core (see `tests/README.md`).
-- `docs/` - usage notes; `docs/DEX.md` documents the 0.8.1 explorer and the
+- `docs/` - usage notes; `docs/DEX.md` documents the 0.8.2 explorer and the
   local Dex++ reference/provenance.
 
 ## Usage
@@ -108,7 +108,7 @@ The menu is organised into tabs. What each one currently does:
   single-frame moves larger than the slider) and `Player Guard` (while AFK, escapes away
   from any player that comes near - see Notes). The menu's own teleports are exempted
   through an internal bypass window.
-- **Utility** - Dex Explorer (native 0.8.1 tree/Properties/search, no remote payload), SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
+- **Utility** - Dex Explorer (native 0.8.2 tree/Properties/search, no remote payload), SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
   Restore Workspace, Click Delete (reversible), Lock Workspace, Tool Grabber, Tool Reach,
   plus `Interactions` (`Auto Click Detectors` and `Auto Touch Parts`) and diagnostics
   (`FE Check`, `Player Info`).
@@ -229,7 +229,7 @@ The menu is organised into tabs. What each one currently does:
 - **Remote assets:** every remaining download (loader, Reviz / ShatterVast payloads, background
   image) uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change
   that single value instead of editing each feature file. Dex no longer downloads a payload.
-- **Dex Explorer (0.8.1):** self-contained `src/features/dex_core.lua` +
+- **Dex Explorer (0.8.2):** self-contained `src/features/dex_core.lua` +
   `dex_ui.lua`. The old root `dex.lua` was an embedded Dex 2.x payload that
   fetched the Roblox API dump and ReflectionMetadata at runtime, which is why
   Properties could be blank. The new tree discovers services from the reference
@@ -240,6 +240,23 @@ The menu is organised into tabs. What each one currently does:
   exposes `getproperties`, that list is used; otherwise a curated per-class
   fallback is shown. See `docs/DEX.md` for provenance, limits and the exact
   lifecycle/ownership rules.
+
+## What's new in 0.8.2
+
+Live startup hotfix. All 96 commands keep their public behaviour.
+
+- **Dex startup crash fixed:** `Theme.stroke` is the UIStroke helper function,
+  so it cannot also be the pink stroke `Color3`. The colour moved to
+  `Theme.strokeColor`; Dex now passes that value to `UIStroke.Color`,
+  `TextColor3` and `ScrollBarImageColor3`. This removes the live
+  `Unable to assign property Color. Color3 expected, got function` failure.
+- **Strict typed test mock:** the bundle mock now rejects wrong types for common
+  GUI properties (Color3, string, boolean, number, EnumItem, Vector2, UDim2,
+  UDim, CFrame, Vector3) instead of silently accepting them. New regressions
+  prove a function cannot be assigned to `BackgroundColor3`, `TextColor3` or
+  `UIStroke.Color`, and that the theme helper and colour stay separate.
+- **Tests:** 129 focused checks + 96-command smoke + Luau compile. Version
+  0.8.2 everywhere.
 
 ## What's new in 0.8.1
 
