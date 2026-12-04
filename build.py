@@ -15,7 +15,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-VERSION = sys.argv[1] if len(sys.argv) > 1 else "0.7.1"
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "0.8.1"
 
 ORDER = [
     "core/compat",
@@ -44,6 +44,8 @@ ORDER = [
     "features/protection",
     "features/interaction",
     "features/misc",
+    "features/dex_core",
+    "features/dex_ui",
     "features/dex",
     "features/reviz",
     "features/shattervast",

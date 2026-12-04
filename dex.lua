@@ -1,3 +1,8 @@
+-- LEGACY REFERENCE ONLY (0.7.1 and earlier).
+-- This is the embedded Dex 2.x payload that fetched the Roblox API dump and
+-- ReflectionMetadata at runtime (see docs/DEX.md). 0.8.0 does NOT load this
+-- file: src/features/dex_core.lua + dex_ui.lua implement the explorer offline.
+-- Kept for provenance/comparison; do not wire it back into loader.lua.
 local EmbeddedModules = {
 ["Explorer"] = function()
 --[[

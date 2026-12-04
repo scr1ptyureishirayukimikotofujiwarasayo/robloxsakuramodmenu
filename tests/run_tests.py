@@ -32,6 +32,7 @@ STAGED = {
     "config": "src/core/config.lua",
     "commands": "src/core/commands.lua",
     "keybinds": "src/core/keybinds.lua",
+    "dex_core": "src/features/dex_core.lua",
     "bundle": "dist/ModMenu.lua",
     "loader": "loader.lua",
     "loader_core": "loader.lua",
@@ -48,15 +49,19 @@ Enum = __H.Enum
 typeof = __H.typeof
 warn = __H.warn
 Color3 = __H.Color3
+Vector2 = __H.Vector2
 Vector3 = __H.Vector3
 UDim = __H.UDim
 UDim2 = __H.UDim2
 CFrame = __H.CFrame
+BrickColor = __H.BrickColor
+NumberRange = __H.NumberRange
+Rect = __H.Rect
 task = __H.task
 Instance = __H.Instance
 game = __H.game
 loadstring = __H.loadstring or loadstring
-Vector2 = __H.Vector2
+getproperties = __H.getproperties
 TweenInfo = __H.TweenInfo
 ColorSequence = __H.ColorSequence
 isfile = __H.fsApi.isfile

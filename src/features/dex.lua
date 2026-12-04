@@ -1,84 +1,80 @@
 --!strict
--- features/dex.luau
--- Toggleable Dex Explorer: loads the self-contained embedded build from the
--- repo on open and destroys the GUIs it created on close.
+-- features/dex.lua
+-- Toggleable, self-contained Dex explorer (0.8.1).
 --
--- Ownership rules (0.7.1 hardening):
---   * Dex parents several top-level ScreenGuis to one holder: the "MainMenu"
---     launcher, the "Intro" splash (self-destructs ~1s after load), the
---     Explorer/Properties "Window" guis, an UNNAMED side-panel gui, plus
---     lazily-created helpers ("Context", "BrickColor", "ExplorerSelections").
---   * Names are far too generic to sweep globally ("Window", "Context" and
---     "MainMenu" are common game GUIs), so we never call FindFirstChild(name,
---     true) to find Dex GUIs.
---   * Instead we snapshot the ScreenGuis under Dex's candidate containers
---     immediately before loading, diff after the chunk ran, and adopt only the
---     new GUIs that are parented to the holder that produced the "MainMenu"/
---     "Intro" markers. Every adopted GUI is tagged with the
---     "ModMenuDexOwned" attribute; later helpers created under that same
---     holder are adopted through a ChildAdded listener.
---   * Cleanup destroys tracked GUIs plus any GUI carrying our ownership tag
---     (left by a crashed previous run). A game GUI that merely shares a name
---     is never touched.
+-- History/rationale:
+--   * 0.7.1 loaded an embedded Dex 2.x payload from dex.lua. That payload
+--     fetched the Roblox API dump + ReflectionMetadata at runtime, so Properties
+--     was empty when either request failed and its service list was incomplete.
+--   * 0.8.0 builds the explorer from features/dex_core.lua + dex_ui.lua. No
+--     remote code or API dump is downloaded; the tree and property fallback work
+--     offline. Dex++ 3.0 (local reference dex++/out.lua) informed the window
+--     layout/interaction but is not executed by the build or tests.
+--   * 0.8.1 hardens live refresh (self-GUI filtering, branch-local invalidation),
+--     real EnumType resolution, full-fidelity editing, selection by Instance,
+--     focused-editor/scroll preservation, per-type editability, row caps,
+--     getproperties map/list handling, search fixes and malformed-handle isOpen.
+--
+-- Ownership rules (kept from 0.7.1):
+--   * Never sweep generic names like "Window", "Context", "MainMenu" or "Intro".
+--     A game GUI with one of those names must never be destroyed.
+--   * The native window is a uniquely-named ScreenGui tagged with the
+--     "ModMenuDexOwned" attribute. Cleanup destroys only the current handle and
+--     GUIs carrying that exact attribute under Dex's candidate holders. The
+--     attribute survives a crashed run, so the next open/close can adopt the
+--     leftover without touching foreign GUIs.
+--   * Loads are serialized with a generation counter: a superseded or
+--     toggled-off load destroys only the GUI it created, and a new request waits
+--     behind the in-flight one instead of stacking two explorers.
 local S = ModMenu.Services
 local Players = S.Players
 
-local DEX_URL = ModMenu.Config.repoBase .. "dex.lua"
-
--- The always-created markers are only used to DISCOVER the holder after a
--- load; they are never matched recursively for deletion.
-local DEX_MARKERS = { "MainMenu", "Intro" }
 local OWNER_ATTRIBUTE = "ModMenuDexOwned"
 
 ModMenu.Features = ModMenu.Features or {}
-ModMenu.Features.Dex = {}
+ModMenu.Features.Dex = ModMenu.Features.Dex or {}
+
+local Dex = ModMenu.Features.Dex
 
 local dexLoaded = false
 local dexGen = 0
 local loading = false
 local pendingOpen = false
--- ScreenGuis created by the current run (snapshot diff / holder ChildAdded).
+local currentHandle: any = nil
+-- ScreenGuis created by the current run (native handle and any tagged helpers).
 local trackedGuis: { [Instance]: boolean } = {}
--- Holders that Dex itself parented GUIs to (gethui folder, CoreGui, PlayerGui).
-local ownedHolders: { [Instance]: boolean } = {}
-local holderConnections: { RBXScriptConnection } = {}
 
 local function candidateParents(): { Instance }
 	local parents: { Instance } = {}
-	if gethui then
+	if type(gethui) == "function" then
 		local ok, ui = pcall(gethui)
-		if ok and ui and ui:IsA("Instance") then
+		if ok and ui and typeof(ui) == "Instance" then
 			table.insert(parents, ui)
 		end
 	end
-	local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
-	if okCore and coreGui then
+	local okCore, coreGui = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if okCore and coreGui and typeof(coreGui) == "Instance" then
 		table.insert(parents, coreGui)
 	end
 	local lp = Players.LocalPlayer
 	if lp then
-		local pg = lp:FindFirstChild("PlayerGui")
-		if pg then
+		local okPg, pg = pcall(function()
+			return lp:FindFirstChild("PlayerGui")
+		end)
+		if okPg and pg then
 			table.insert(parents, pg)
 		end
 	end
 	return parents
 end
 
--- All ScreenGuis currently under the holders Dex can parent to.
-local function collectScreenGuis(): { [Instance]: boolean }
-	local set: { [Instance]: boolean } = {}
-	for _, parent in candidateParents() do
-		local ok, descendants = pcall(function() return parent:GetDescendants() end)
-		if ok then
-			for _, child in descendants do
-				if child:IsA("ScreenGui") then
-					set[child] = true
-				end
-			end
-		end
-	end
-	return set
+local function isOwned(gui: Instance): boolean
+	local ok, value = pcall(function()
+		return gui:GetAttribute(OWNER_ATTRIBUTE)
+	end)
+	return ok and value == true
 end
 
 local function markOwned(gui: Instance)
@@ -88,25 +84,19 @@ local function markOwned(gui: Instance)
 	end)
 end
 
-local function isOwned(gui: Instance): boolean
-	if trackedGuis[gui] then
-		return true
-	end
-	local ok, value = pcall(function()
-		return gui:GetAttribute(OWNER_ATTRIBUTE)
-	end)
-	return ok and value == true
-end
-
--- Adopt GUIs left behind by a previous run that crashed before it could clean
--- up. The attribute is our marker, so a foreign GUI with the same name is not
--- adopted.
-local function adoptOwnedGuis()
+-- Adopt only GUIs carrying our attribute. This is intentionally not a name
+-- check: a foreign "Window"/"MainMenu"/"SakuraDexExplorer" is never swept.
+local function adoptTaggedGuis()
 	for _, parent in candidateParents() do
-		local ok, descendants = pcall(function() return parent:GetDescendants() end)
-		if ok then
+		local ok, descendants = pcall(function()
+			return parent:GetDescendants()
+		end)
+		if ok and descendants then
 			for _, child in descendants do
-				if child:IsA("ScreenGui") and isOwned(child) then
+				local okIsA, isScreenGui = pcall(function()
+					return child:IsA("ScreenGui")
+				end)
+				if okIsA and isScreenGui and isOwned(child) then
 					trackedGuis[child] = true
 				end
 			end
@@ -114,139 +104,172 @@ local function adoptOwnedGuis()
 	end
 end
 
-local function stopHolderTracking()
-	for _, conn in holderConnections do
-		pcall(function() conn:Disconnect() end)
+local function safeParent(instance: any): any
+	if instance == nil then
+		return nil
 	end
-	table.clear(holderConnections)
-end
-
-local function playerGui(): Instance?
-	local lp = Players.LocalPlayer
-	return lp and lp:FindFirstChild("PlayerGui")
-end
-
-local function watchHolder(holder: Instance)
-	if ownedHolders[holder] then
-		return
-	end
-	-- PlayerGui is shared with the game: never adopt GUIs that appear there
-	-- after the load snapshot. The initial diff already owns Dex's GUIs when it
-	-- falls back to PlayerGui; lazy helpers are left to Dex's own lifecycle.
-	if holder == playerGui() then
-		return
-	end
-	ownedHolders[holder] = true
-	local ok, conn = pcall(function()
-		return holder.ChildAdded:Connect(function(child: Instance)
-			-- Dex creates its lazy helper GUIs after the load snapshot. Anything
-			-- new under Dex's own holder belongs to that run.
-			if not loading and not dexLoaded then
-				return
-			end
-			if child:IsA("ScreenGui") then
-				markOwned(child)
-			end
-		end)
+	local ok, parent = pcall(function()
+		return instance.Parent
 	end)
-	if ok and conn then
-		table.insert(holderConnections, conn)
-	end
+	return if ok then parent else nil
 end
 
--- Diff the holders' ScreenGuis around the load. The "MainMenu"/"Intro" markers
--- tell us which holder belongs to Dex; only new GUIs under THAT holder are
--- adopted, so unrelated GUIs that appear during the load are ignored.
-local function trackNewGuis(before: { [Instance]: boolean }): { Instance }
-	local after = collectScreenGuis()
-
-	local holder: Instance? = nil
-	for gui in after do
-		if not before[gui] and (gui.Name == DEX_MARKERS[1] or gui.Name == DEX_MARKERS[2]) then
-			holder = gui.Parent
-			break
+local function handleGui(handle: any): any
+	if type(handle) ~= "table" then
+		return nil
+	end
+	local okGui, gui = pcall(function()
+		return handle.Gui
+	end)
+	if okGui and gui ~= nil then
+		return gui
+	end
+	-- Parent fallback: a partially-mocked/malformed handle may expose Root but
+	-- not Gui. Walk up a bounded chain looking for the ScreenGui.
+	local okRoot, root = pcall(function()
+		return handle.Root
+	end)
+	if okRoot and root ~= nil then
+		local current = root
+		for _ = 1, 8 do
+			local parent = safeParent(current)
+			if parent == nil then
+				break
+			end
+			local okIsa, isScreen = pcall(function()
+				return parent:IsA("ScreenGui")
+			end)
+			if okIsa and isScreen then
+				return parent
+			end
+			current = parent
 		end
+		return root
 	end
-
-	local created: { Instance } = {}
-	if holder == nil then
-		return created
-	end
-	watchHolder(holder)
-	for gui in after do
-		if not before[gui] and gui.Parent == holder then
-			markOwned(gui)
-			created[#created + 1] = gui
-		end
-	end
-	return created
+	return nil
 end
 
-local function removeGuis(guis: { Instance })
-	for _, gui in guis do
-		trackedGuis[gui] = nil
-		pcall(function() gui:Destroy() end)
+local function isMounted(instance: any): boolean
+	if instance == nil then
+		return false
+	end
+	local okParent, parent = pcall(function()
+		return instance.Parent
+	end)
+	if okParent and parent ~= nil then
+		return true
+	end
+	-- Some executors protect Parent reads; IsDescendantOf still answers whether
+	-- the GUI is in the DataModel.
+	local okDescendant, descendant = pcall(function()
+		return instance:IsDescendantOf(game)
+	end)
+	return okDescendant and descendant == true
+end
+
+local function destroyHandle(handle: any)
+	if type(handle) ~= "table" then
+		return
+	end
+	local okDestroy, destroy = pcall(function()
+		return handle.Destroy
+	end)
+	if okDestroy and type(destroy) == "function" then
+		pcall(destroy, handle)
+		return
+	end
+	local gui = handleGui(handle)
+	if gui ~= nil then
+		pcall(function()
+			gui:Destroy()
+		end)
 	end
 end
 
--- Tracked guis + attribute-adopted leftovers. No name sweep: only instances
--- this module created (or a previous Dex run tagged) are destroyed.
 local function removeAllDexGuis()
 	local all: { Instance } = {}
 	for gui in trackedGuis do
 		all[#all + 1] = gui
 	end
 	table.clear(trackedGuis)
-	stopHolderTracking()
-	table.clear(ownedHolders)
-	adoptOwnedGuis()
+	adoptTaggedGuis()
 	for gui in trackedGuis do
 		all[#all + 1] = gui
 	end
 	table.clear(trackedGuis)
-	removeGuis(all)
-end
-
-ModMenu.Features.Dex.isOpen = function(): boolean
-	adoptOwnedGuis()
-	for gui in trackedGuis do
-		if gui.Parent ~= nil then
-			return true
-		end
+	for _, gui in all do
+		pcall(function()
+			gui:Destroy()
+		end)
 	end
-	return false
 end
 
-local function clearDexToggle()
+local clearDexToggle = function()
 	local Actions = ModMenu.Actions
 	if Actions and type(Actions.clearToggle) == "function" then
 		pcall(Actions.clearToggle, "utility.dex")
 	end
 end
 
-ModMenu.Features.Dex.close = function()
+local function defaultBuilder(): any
+	local ui = ModMenu.Features and ModMenu.Features.DexUI
+	if not ui or type(ui.mount) ~= "function" then
+		error("Dex UI module is not loaded")
+	end
+	return ui.mount({
+		OnClose = function()
+			-- The close button is a user action: turn the owning toggle off and
+			-- tear down the window. clearToggle in close() syncs the widget.
+			Dex.close()
+			ModMenu.Notify("Dex Explorer", "Closed.")
+		end,
+	})
+end
+
+Dex.isOpen = function(): boolean
+	adoptTaggedGuis()
+	local gui = handleGui(currentHandle)
+	if gui ~= nil and isMounted(gui) then
+		return true
+	end
+	for trackedGui in trackedGuis do
+		if isMounted(trackedGui) then
+			return true
+		end
+	end
+	return false
+end
+
+function Dex.close()
 	pendingOpen = false
 	dexGen += 1
+	local handle = currentHandle
+	currentHandle = nil
+	destroyHandle(handle)
 	removeAllDexGuis()
 	dexLoaded = false
+	clearDexToggle()
 end
 
 local requestLoad: () -> ()
 
 requestLoad = function()
-	if dexLoaded and ModMenu.Features.Dex.isOpen() then
+	if dexLoaded and Dex.isOpen() then
 		return -- already running; avoid stacking a second copy
 	end
 
-	-- Supersede whatever is current or in flight, then drop every gui it made.
+	-- Supersede whatever is current or in flight, then drop every GUI it made.
 	dexGen += 1
+	local handle = currentHandle
+	currentHandle = nil
+	destroyHandle(handle)
 	removeAllDexGuis()
 	dexLoaded = false
 
 	if loading then
 		-- A load is already in flight: it sees the generation bump, cleans up
-		-- its own guis and re-runs this request once it finishes. Two loads
-		-- never overlap, so a slow run cannot destroy the newer run's guis.
+		-- its own GUI and re-runs this request once it finishes. Two loads never
+		-- overlap, so a slow run cannot destroy the newer run's window.
 		pendingOpen = true
 		return
 	end
@@ -254,32 +277,41 @@ requestLoad = function()
 	loading = true
 	local gen = dexGen
 	task.spawn(function()
-		local before = collectScreenGuis()
-		local ok, err = pcall(function()
-			local source = game:HttpGet(DEX_URL, true)
-			local chunk = loadstring(source)
-			if not chunk then
-				error("failed to compile dex.lua")
+		local builder = Dex._builder or defaultBuilder
+		local ok, result = pcall(builder)
+		if ok then
+			currentHandle = result
+			if type(result) == "table" and result.Gui then
+				markOwned(result.Gui)
 			end
-			chunk()
-		end)
-		local created = trackNewGuis(before)
+			-- The default UI tags its root during mount. Adopt it explicitly so
+			-- a builder that creates tagged helper GUIs is covered too.
+			adoptTaggedGuis()
+		end
 		loading = false
 
 		if gen ~= dexGen then
-			-- Superseded (or toggled off) while the payload was still loading.
-			removeGuis(created)
+			-- Superseded (or toggled off) while the builder was running.
+			if ok then
+				currentHandle = nil
+				destroyHandle(result)
+			end
+			removeAllDexGuis()
 			dexLoaded = false
 		elseif ok then
 			dexLoaded = true
 			ModMenu.Notify("Dex Explorer", "Opened.")
 		else
-			-- A failed load can leave the "Intro" splash on screen; remove
-			-- everything this run created instead of stranding it.
-			removeGuis(created)
+			-- A failed build must not leave a half-created window or a lit
+			-- toggle behind.
+			if currentHandle then
+				destroyHandle(currentHandle)
+				currentHandle = nil
+			end
+			removeAllDexGuis()
 			dexLoaded = false
 			clearDexToggle()
-			ModMenu.Notify("Dex Explorer", "Failed to load: " .. tostring(err))
+			ModMenu.Notify("Dex Explorer", "Failed to load: " .. tostring(result))
 		end
 
 		if pendingOpen then
@@ -289,16 +321,35 @@ requestLoad = function()
 	end)
 end
 
-ModMenu.Features.Dex.open = function()
+Dex.open = function()
 	requestLoad()
 end
 
 -- Toggle entry point: pass true to open, false to close.
-ModMenu.Features.Dex.toggle = function(state: boolean)
+Dex.toggle = function(state: boolean)
 	if state then
-		ModMenu.Features.Dex.open()
+		Dex.open()
 	else
-		ModMenu.Features.Dex.close()
+		Dex.close()
 		ModMenu.Notify("Dex Explorer", "Closed.")
 	end
 end
+
+-- Test/diagnostic hooks. `_builder` is intentionally explicit: tests replace
+-- it with a fake handle; production never downloads or executes remote code.
+Dex._builder = nil
+Dex.getHandle = function(): any
+	return currentHandle
+end
+Dex._trackedCount = function(): number
+	adoptTaggedGuis()
+	local count = 0
+	for _ in trackedGuis do
+		count += 1
+	end
+	return count
+end
+
+-- A crashed previous run may have left an attributed GUI behind. Re-executing
+-- the menu is the natural cleanup point; this still only touches our tag.
+pcall(removeAllDexGuis)

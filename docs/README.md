@@ -1,4 +1,4 @@
-# Mod Menu 0.7.1
+# Mod Menu 0.8.1
 
 Client-side Roblox mod menu generated from the supplied source files.
 
@@ -9,7 +9,8 @@ Client-side Roblox mod menu generated from the supplied source files.
 - `build.py` - concatenates `src/*.lua` into the bundle (`python build.py [version]`).
 - `loader.lua` - fetches and runs each module from this repository.
 - `tests/` - offline Luau tests (`python tests/run_tests.py --luau <path>`).
-- `docs/` - usage notes.
+- `docs/` - usage notes; `docs/DEX.md` covers the 0.8.1 explorer and its local
+  Dex++ reference/provenance.
 
 ## Usage
 
@@ -84,7 +85,7 @@ the keyboard, and the visible `>_` button is the fallback.
   `Block Hats`, View Player, Unview, Reset Movement.
 - **Protection** - `Anti-Fling` and `Anti-Teleport`, plus `Player Guard` (AFK proximity
   escape; see Notes).
-- **Utility** - Dex Explorer, SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
+- **Utility** - Dex Explorer (native 0.8.1 tree/Properties/search), SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
   Restore Workspace, Click Delete (reversible), Lock Workspace, Tool Grabber, Tool Reach,
   `Interactions` and diagnostics (`FE Check`, `Player Info`).
 - **Settings** - Open Key, Hide Other GUIs, Background Image on/off and brightness,
@@ -121,10 +122,17 @@ the keyboard, and the visible `>_` button is the fallback.
   folder), auto-downloading `picture.png` into `ModMenuBackground.png` if missing.
   If `getcustomasset` is unavailable it falls back to the uploaded decal id in
   `BACKGROUND_ASSET_ID` (src/ui/menu.lua), then to a solid background.
-- **Remote assets:** every download (loader, Dex / Reviz / ShatterVast payloads, background image)
-  uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change that
-  single value instead of editing each feature file.
+- **Remote assets:** every remaining download (loader, Reviz / ShatterVast payloads, background
+  image) uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change
+  that single value instead of editing each feature file. Dex is self-contained since 0.8.0.
   No Roblox upload is needed on Real.
+- **Dex Explorer (0.8.1):** the old remote Dex 2.x payload is no longer loaded. The native
+  explorer discovers services from the reference order plus the live DataModel, lazily populates
+  the tree, supports search (`/isa`, `/remotes`, `/rad`, `/class`, `/name`, ...), selection,
+  expand/collapse/refresh and a filterable Properties pane. Properties uses executor
+  `getproperties` when available and a curated per-class fallback otherwise; edits are type-aware
+  and guarded. Lifecycle remains serialized/failure-safe and cleanup is attribute-only
+  (`ModMenuDexOwned`), never a generic-name sweep. See `docs/DEX.md` for provenance and limits.
 - **Background controls:** Settings > Background has an on/off toggle and a
   brightness slider (0-255, default 80). Both persist in `ModMenuConfig.json`.
   Lower = darker photo = more text contrast.
@@ -196,6 +204,59 @@ the keyboard, and the visible `>_` button is the fallback.
   enable only one at a time.
 - Effects are client-local unless the game deliberately exposes server behavior.
 - Server-authoritative values cannot be permanently changed from the client.
+
+## What's new in 0.8.1
+
+Dex correctness/hardening release; all 96 commands are preserved.
+
+- **Refresh isolation:** descendant handlers ignore the Dex and Sakura menu
+  GUIs, cannot be triggered by their own render, and only invalidate the nearest
+  cached branch. Collapsed branches are refreshed lazily when opened.
+- **Live enums:** real `EnumItem.EnumType` objects resolve via protected
+  indexing/`GetEnumItems()`, with case-insensitive and qualified-name edits.
+- **Full-fidelity editing:** a separate `EditText` carries Color3 hex,
+  full-precision vector/UDim components, raw long/escaped strings and CFrame
+  position; display `ValueText` stays compact. Parsing accepts both forms and
+  CFrame position edits keep rotation.
+- **Selection/focus/scroll:** selection survives refresh by Instance identity;
+  focused editors are not destroyed by auto refresh; Properties scroll position
+  is preserved for same-instance renders/filters.
+- **Honest editability:** writable fields such as `ImageLabel.Image`,
+  `Sound.SoundId`, `WorldPivot` and assembly velocities are editable; genuinely
+  protected or unsupported types are read-only with a reason. BrickColor,
+  NumberRange and Rect editors added.
+- **Search/scale:** `/rad` caches the root once and rejects invalid/negative
+  radii; `/isa` is case-insensitive across base classes; whitespace is the all
+  filter; every documented mode is tested. Tree rendering is capped at 500 rows
+  with an explicit truncation status.
+- **Properties/getproperties:** maps, lists and empty results are handled,
+  functions/signals are skipped, and curated fields are always merged. Shared
+  pcall-guarded setProperty path; weak-key tree caches.
+- **`Dex.isOpen`:** malformed handles no longer throw and Root/ancestor fallback
+  is used.
+- **Tests:** 127 focused checks + 96-command smoke + Luau compile. Version
+  0.8.1 everywhere.
+
+## What's new in 0.8.0
+
+- **Native Dex Explorer:** removed the runtime Dex 2.x payload. `dex_core.lua`
+  discovers the full live service set (including later services), lazily builds
+  the tree and provides `/isa`, `/remotes`, `/bindables`, `/scripts`, `/services`,
+  `/players`, `/rad`, `/class` and `/name` search with a traversal cap.
+  `dex_ui.lua` adds selection, expand/collapse, refresh, "Search workspace",
+  filterable Properties, category headers, attributes and typed guarded editing.
+- **Properties:** executor `getproperties` when available; otherwise a curated
+  per-class fallback. The old blank pane came from the payload's runtime API/RMD
+  downloads. Unsafe fields (`ClassName`, `Parent`, absolute/identity/source/asset
+  fields) are refused; writes are pcall-guarded.
+- **Lifecycle:** serialized generation-guarded mounts, failure toggle sync,
+  debounced live descendant refresh, reopen without stacking, and attribute-only
+  cleanup (`ModMenuDexOwned`). Foreign generic GUI names are never swept.
+- **Reference:** local `dex++/out.lua` (Dex++ 3.0 by Chillz) inspected read-only
+  for layout/interaction; not executed, fetched or redistributed. See
+  `docs/DEX.md`.
+- Tests: new Dex model suite plus rewritten bundle lifecycle tests; full suite
+  115 focused checks + 96-command smoke + compile. Version 0.8.0 everywhere.
 
 ## What's new in 0.7.1
 

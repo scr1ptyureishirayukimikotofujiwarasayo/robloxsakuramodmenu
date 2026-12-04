@@ -50,8 +50,11 @@ local EVENTS = {
 	InputEnded = true,
 	FocusLost = true,
 	Focused = true,
+	ReturnPressed = true,
 	ChildAdded = true,
 	ChildRemoved = true,
+	DescendantAdded = true,
+	DescendantRemoving = true,
 	CharacterAdded = true,
 	CharacterRemoving = true,
 	PlayerAdded = true,
@@ -73,6 +76,85 @@ local GUI_CLASSES = {
 }
 local PART_CLASSES = { Part = true, MeshPart = true, HumanoidRootPart = true, BasePart = true }
 local ALLOWED_EVENTS = EVENTS
+
+-- Approximate the Roblox inheritance chain for the classes the menu/test suite
+-- uses. IsA(base) must work for /isa base-class resolution and property maps.
+local BASE_CLASSES = {
+	Instance = { "Instance" },
+	Part = { "BasePart", "PVInstance" },
+	MeshPart = { "BasePart", "PVInstance" },
+	WedgePart = { "BasePart", "PVInstance" },
+	TrussPart = { "BasePart", "PVInstance" },
+	HumanoidRootPart = { "BasePart", "PVInstance" },
+	Terrain = { "BasePart", "PVInstance" },
+	Model = { "PVInstance" },
+	Frame = { "GuiObject", "GuiBase2d" },
+	ScrollingFrame = { "GuiObject", "GuiBase2d" },
+	TextLabel = { "GuiObject", "GuiBase2d" },
+	TextButton = { "GuiButton", "GuiObject", "GuiBase2d" },
+	TextBox = { "GuiObject", "GuiBase2d" },
+	ImageLabel = { "GuiObject", "GuiBase2d" },
+	ImageButton = { "GuiButton", "GuiObject", "GuiBase2d" },
+	ScreenGui = { "LayerCollector" },
+	Script = { "LuaSourceContainer", "BaseScript" },
+	LocalScript = { "LuaSourceContainer", "BaseScript" },
+	ModuleScript = { "LuaSourceContainer" },
+	RemoteEvent = { "BaseRemoteEvent" },
+	UnreliableRemoteEvent = { "BaseRemoteEvent" },
+	BindableEvent = { "Instance" },
+	BindableFunction = { "Instance" },
+	StringValue = { "ValueBase" },
+	NumberValue = { "ValueBase" },
+	BoolValue = { "ValueBase" },
+	ObjectValue = { "ValueBase" },
+	CFrameValue = { "ValueBase" },
+	Color3Value = { "ValueBase" },
+	PointLight = { "Light" },
+	SpotLight = { "Light" },
+	SurfaceLight = { "Light" },
+	Attachment = { "Instance" },
+	ParticleEmitter = { "Instance" },
+	Humanoid = { "Instance" },
+	Player = { "Instance" },
+	Team = { "Instance" },
+	Sound = { "Instance" },
+	Folder = { "Instance" },
+}
+
+local function baseClassesOf(class)
+	return BASE_CLASSES[class]
+end
+
+local function collectSubtree(node, out)
+	out[#out + 1] = node
+	for _, child in node._children or {} do
+		collectSubtree(child, out)
+	end
+	return out
+end
+
+local function signalOf(instance, name)
+	local signalValue = instance[name]
+	if signalValue and signalValue.handlers then
+		return signalValue
+	end
+	return nil
+end
+
+local function fireAncestors(start, eventName, target)
+	local current = start
+	local guard = 0
+	while current and guard < 2000 do
+		guard += 1
+		local handle = signalOf(current, eventName)
+		if handle then
+			for _, handler in handle.handlers do
+				handler(target)
+			end
+		end
+		current = current.Parent
+	end
+end
 
 local function newInstance(className)
 	local object = {
@@ -100,14 +182,13 @@ local function newInstance(className)
 		if classNameWanted == "BasePart" and PART_CLASSES[self.ClassName] then
 			return true
 		end
-		if classNameWanted == "Humanoid" then
-			return self.ClassName == "Humanoid"
-		end
-		if classNameWanted == "Player" then
-			return self.ClassName == "Player"
-		end
-		if classNameWanted == "Terrain" then
-			return self.ClassName == "Terrain"
+		local bases = baseClassesOf(self.ClassName)
+		if bases then
+			for _, base in bases do
+				if base == classNameWanted then
+					return true
+				end
+			end
 		end
 		return false
 	end
@@ -210,19 +291,30 @@ local function newInstance(className)
 	end
 
 	function methods:Destroy()
+		if rawget(self, "_destroyed") then
+			return
+		end
 		for _, child in self:GetChildren() do
 			child:Destroy()
 		end
 		self._children = {}
-		if self._parent then
-			for index, child in self._parent._children do
+		local old = rawget(self, "_parent")
+		if old then
+			for index, child in old._children do
 				if child == self then
-					table.remove(self._parent._children, index)
+					table.remove(old._children, index)
 					break
 				end
 			end
+			local removed = signalOf(old, "ChildRemoved")
+			if removed then
+				for _, handler in removed.handlers do
+					handler(self)
+				end
+			end
+			fireAncestors(old, "DescendantRemoving", self)
 		end
-		self._parent = nil
+		rawset(self, "_parent", nil)
 		self._destroyed = true
 	end
 
@@ -232,6 +324,14 @@ local function newInstance(className)
 
 	function methods:GetAttribute(name)
 		return self._attributes[name]
+	end
+
+	function methods:GetAttributes()
+		local copy = {}
+		for key, value in self._attributes do
+			copy[key] = value
+		end
+		return copy
 	end
 
 	function methods:IsFocused()
@@ -331,21 +431,27 @@ local function newInstance(className)
 							break
 						end
 					end
-					local removed = old.ChildRemoved
+					local removed = signalOf(old, "ChildRemoved")
 					if removed then
 						for _, handler in removed.handlers do
 							handler(self)
 						end
 					end
+					for _, node in collectSubtree(self, {}) do
+						fireAncestors(old, "DescendantRemoving", node)
+					end
 				end
 				rawset(self, "_parent", value)
 				if value then
 					table.insert(value._children, self)
-					local added = value.ChildAdded
+					local added = signalOf(value, "ChildAdded")
 					if added then
 						for _, handler in added.handlers do
 							handler(self)
 						end
+					end
+					for _, node in collectSubtree(self, {}) do
+						fireAncestors(value, "DescendantAdded", node)
 					end
 				end
 				return
@@ -369,12 +475,22 @@ function typeof(value)
 		return "EnumItem"
 	elseif value.__color then
 		return "Color3"
-	elseif value.__vector then
+	elseif value.__vector2 then
 		return "Vector2"
-	elseif value.__vector3 then
+	elseif value.__vector or value.__vector3 then
 		return "Vector3"
+	elseif value.__udim then
+		return "UDim"
 	elseif value.__udim2 then
 		return "UDim2"
+	elseif value.__cframe then
+		return "CFrame"
+	elseif value.__brickColor then
+		return "BrickColor"
+	elseif value.__numberRange then
+		return "NumberRange"
+	elseif value.__rect then
+		return "Rect"
 	elseif value.__instance then
 		return "Instance"
 	end
@@ -387,11 +503,53 @@ end
 
 local enumMt = {
 	__tostring = function(self)
-		return self.Name
+		local typeName = self.EnumType and self.EnumType.Name or "Enum"
+		return "Enum." .. tostring(typeName) .. "." .. tostring(self.Name)
 	end,
 }
-local function enumItem(enumType, name, value)
-	return setmetatable({ Name = name, Value = value or 1, EnumType = enumType, __enumItem = true }, enumMt)
+
+-- Real EnumItems carry an Enum object in .EnumType. Model that shape: the Enum
+-- exposes a Name, name indexing and GetEnumItems(), so tests catch code that
+-- assumed .EnumType was a string.
+local enumTypes = {}
+local function lazyEnum(enumType, preset)
+	local enum = { Name = enumType, __enumType = true }
+	local items = {}
+	local byName = {}
+	local known = {}
+	for _, name in preset or {} do
+		known[name] = true
+	end
+	function enum:GetEnumItems()
+		local out = {}
+		for index, item in items do
+			out[index] = item
+		end
+		return out
+	end
+	setmetatable(enum, {
+		__index = function(self, key)
+			if type(key) ~= "string" or not known[key] then
+				return nil
+			end
+			local item = byName[key]
+			if item then
+				return item
+			end
+			item = setmetatable({ Name = key, Value = #items + 1, EnumType = self, __enumItem = true }, enumMt)
+			items[#items + 1] = item
+			byName[key] = item
+			return item
+		end,
+		__tostring = function(self)
+			return "Enum." .. tostring(self.Name)
+		end,
+	})
+	enumTypes[#enumTypes + 1] = enum
+	for _, name in preset or {} do
+		local _ = enum[name]
+	end
+	return enum
 end
 
 local keyOrder = {
@@ -401,47 +559,38 @@ local keyOrder = {
 	"F", "G", "H", "K", "W", "A", "S", "D", "E", "Q", "R", "T", "Y", "U", "I", "O", "P",
 	"Z", "X", "C", "V", "B", "N", "M", "One", "Two", "Three",
 }
-local keyMap = {}
+local keyMap = lazyEnum("KeyCode", keyOrder)
 for index, name in keyOrder do
-	keyMap[name] = enumItem("KeyCode", name, index)
-end
-function keyMap.GetEnumItems(_self)
-	local out = {}
-	for _, name in keyOrder do
-		table.insert(out, keyMap[name])
-	end
-	return out
-end
-
-local function lazyEnum(enumType)
-	return setmetatable({}, {
-		__index = function(self, key)
-			local item = enumItem(enumType, key)
-			rawset(self, key, item)
-			return item
-		end,
-	})
+	keyMap[name].Value = index
 end
 
 Enum = {
 	KeyCode = keyMap,
-	Font = lazyEnum("Font"),
-	UserInputType = lazyEnum("UserInputType"),
-	CoreGuiType = lazyEnum("CoreGuiType"),
-	AutomaticSize = lazyEnum("AutomaticSize"),
-	SortOrder = lazyEnum("SortOrder"),
-	TextXAlignment = lazyEnum("TextXAlignment"),
-	TextYAlignment = lazyEnum("TextYAlignment"),
-	TextTruncate = lazyEnum("TextTruncate"),
-	ScaleType = lazyEnum("ScaleType"),
-	EasingStyle = lazyEnum("EasingStyle"),
-	EasingDirection = lazyEnum("EasingDirection"),
-	ActuatorRelativeTo = lazyEnum("ActuatorRelativeTo"),
-	HumanoidStateType = lazyEnum("HumanoidStateType"),
-	Material = lazyEnum("Material"),
-	QualityLevel = lazyEnum("QualityLevel"),
-	RaycastFilterType = lazyEnum("RaycastFilterType"),
+	Font = lazyEnum("Font", { "SourceSans", "Gotham", "GothamBold" }),
+	UserInputType = lazyEnum("UserInputType", { "MouseButton1", "MouseMovement", "Touch", "Keyboard" }),
+	CoreGuiType = lazyEnum("CoreGuiType", { "All", "PlayerList", "Health" }),
+	AutomaticSize = lazyEnum("AutomaticSize", { "Y" }),
+	SortOrder = lazyEnum("SortOrder", { "LayoutOrder" }),
+	TextXAlignment = lazyEnum("TextXAlignment", { "Left", "Right", "Center" }),
+	TextYAlignment = lazyEnum("TextYAlignment", { "Top", "Center", "Bottom" }),
+	TextTruncate = lazyEnum("TextTruncate", { "AtEnd" }),
+	ZIndexBehavior = lazyEnum("ZIndexBehavior", { "Sibling", "Global" }),
+	ScaleType = lazyEnum("ScaleType", { "Stretch", "Slice", "Crop" }),
+	EasingStyle = lazyEnum("EasingStyle", { "Linear", "Quad", "Quart", "Back" }),
+	EasingDirection = lazyEnum("EasingDirection", { "In", "Out" }),
+	ActuatorRelativeTo = lazyEnum("ActuatorRelativeTo", { "Attachment0", "World" }),
+	HumanoidStateType = lazyEnum("HumanoidStateType", { "Running", "Freefall", "GettingUp", "Physics" }),
+	Material = lazyEnum("Material", { "Plastic", "Wood", "Neon", "Glass", "Metal", "Air" }),
+	QualityLevel = lazyEnum("QualityLevel", { "Automatic", "Level01" }),
+	RaycastFilterType = lazyEnum("RaycastFilterType", { "Exclude", "Include" }),
 }
+function Enum.GetEnums()
+	local out = {}
+	for index, enum in enumTypes do
+		out[index] = enum
+	end
+	return out
+end
 
 Color3 = {}
 function Color3.new(r, g, b)
@@ -465,8 +614,9 @@ end
 
 Vector2 = {}
 function Vector2.new(x, y)
-	return { X = x or 0, Y = y or 0, __vector = true }
+	return { X = x or 0, Y = y or 0, __vector2 = true }
 end
+Vector2.zero = Vector2.new(0, 0)
 local vectorMt = {}
 vectorMt.__index = function(self, key)
 	if key == "Magnitude" then
@@ -507,17 +657,96 @@ end
 Vector3.zero = Vector3.new(0, 0, 0)
 Vector3.yAxis = Vector3.new(0, 1, 0)
 
-CFrame = {}
-function CFrame.new(x, y, z)
-	if type(x) == "table" then
-		return { Position = x }
+local IDENTITY_ROTATION = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }
+local cframeMt = {}
+
+local function rotationMul(a, b)
+	return {
+		a[1] * b[1] + a[2] * b[4] + a[3] * b[7],
+		a[1] * b[2] + a[2] * b[5] + a[3] * b[8],
+		a[1] * b[3] + a[2] * b[6] + a[3] * b[9],
+		a[4] * b[1] + a[5] * b[4] + a[6] * b[7],
+		a[4] * b[2] + a[5] * b[5] + a[6] * b[8],
+		a[4] * b[3] + a[5] * b[6] + a[6] * b[9],
+		a[7] * b[1] + a[8] * b[4] + a[9] * b[7],
+		a[7] * b[2] + a[8] * b[5] + a[9] * b[8],
+		a[7] * b[3] + a[8] * b[6] + a[9] * b[9],
+	}
+end
+
+local function rotationApply(rotation, vector)
+	return Vector3.new(
+		rotation[1] * vector.X + rotation[2] * vector.Y + rotation[3] * vector.Z,
+		rotation[4] * vector.X + rotation[5] * vector.Y + rotation[6] * vector.Z,
+		rotation[7] * vector.X + rotation[8] * vector.Y + rotation[9] * vector.Z
+	)
+end
+
+local function makeCFrame(position, rotation)
+	return setmetatable({ Position = position, _rot = rotation, __cframe = true }, cframeMt)
+end
+
+cframeMt.__index = function(self, key)
+	if key == "Rotation" then
+		return makeCFrame(Vector3.new(0, 0, 0), self._rot)
+	elseif key == "X" then
+		return self.Position.X
+	elseif key == "Y" then
+		return self.Position.Y
+	elseif key == "Z" then
+		return self.Position.Z
+	elseif key == "LookVector" then
+		return rotationApply(self._rot, Vector3.new(0, 0, -1))
 	end
-	return { Position = Vector3.new(x, y, z) }
+	return nil
+end
+cframeMt.__mul = function(a, b)
+	if type(b) == "table" and b.__cframe then
+		return makeCFrame(a.Position + rotationApply(a._rot, b.Position), rotationMul(a._rot, b._rot))
+	elseif type(b) == "table" and b.__vector3 then
+		return a.Position + rotationApply(a._rot, b)
+	end
+	return nil
+end
+
+CFrame = {}
+function CFrame.new(a, b, c, d, e, f, g, h, i, j, k, l)
+	if type(a) == "table" and a.__cframe then
+		return makeCFrame(a.Position, a._rot)
+	elseif type(a) == "table" then
+		return makeCFrame(a, IDENTITY_ROTATION)
+	elseif d ~= nil then
+		return makeCFrame(Vector3.new(a, b, c), { d, e, f, g, h, i, j, k, l })
+	end
+	return makeCFrame(Vector3.new(a, b, c), IDENTITY_ROTATION)
+end
+CFrame.identity = CFrame.new(0, 0, 0)
+
+BrickColor = {}
+function BrickColor.new(value)
+	if type(value) == "number" then
+		return { Name = "Brick" .. tostring(value), Number = value, __brickColor = true }
+	end
+	return { Name = tostring(value or "Medium stone grey"), Number = 194, __brickColor = true }
+end
+
+NumberRange = {}
+function NumberRange.new(minimum, maximum)
+	return { Min = minimum or 0, Max = maximum or minimum or 0, __numberRange = true }
+end
+
+Rect = {}
+function Rect.new(minX, minY, maxX, maxY)
+	return {
+		Min = Vector2.new(minX or 0, minY or 0),
+		Max = Vector2.new(maxX or 0, maxY or 0),
+		__rect = true,
+	}
 end
 
 UDim = {}
 function UDim.new(scale, offset)
-	return { Scale = scale or 0, Offset = offset or 0 }
+	return { Scale = scale or 0, Offset = offset or 0, __udim = true }
 end
 UDim2 = {}
 function UDim2.new(xs, xo, ys, yo)
@@ -702,6 +931,8 @@ services.CoreGui = coreGui
 game = {
 	PlaceId = 1,
 	JobId = "test-job",
+	DescendantAdded = signal(),
+	DescendantRemoving = signal(),
 	GetService = function(_self, name)
 		return services[name] or makeSignalService({})
 	end,
@@ -715,6 +946,10 @@ game = {
 		return {}
 	end,
 }
+game._children = {}
+-- Parent CoreGui under the DataModel so descendant events for menu/Dex GUIs
+-- (the common chooseParent() result) really reach game.DescendantAdded.
+coreGui.Parent = game
 
 -- Executor/file globals used by compat and config.
 writefile = function(path, data)
@@ -743,6 +978,7 @@ warn = function(...)
 end
 
 local taskDeferQueue = {}
+local taskDelayQueue = {}
 task = {
 	spawn = function(fn, ...)
 		local ok, err = pcall(fn, ...)
@@ -756,7 +992,11 @@ task = {
 			fn(table.unpack(args))
 		end)
 	end,
-	delay = function()
+	delay = function(_seconds, fn, ...)
+		local args = { ... }
+		table.insert(taskDelayQueue, function()
+			fn(table.unpack(args))
+		end)
 		return nil
 	end,
 	wait = function()
@@ -768,6 +1008,23 @@ function M.runDeferred()
 	taskDeferQueue = {}
 	for _, fn in pending do
 		fn()
+	end
+end
+-- Bounded delayed-task drain: a refresh handler that reschedules itself forever
+-- is reported as a loop instead of hanging the test process.
+function M.runDelayed(maxPasses)
+	local passes = 0
+	while #taskDelayQueue > 0 do
+		passes += 1
+		if passes > (maxPasses or 20) then
+			taskDelayQueue = {}
+			error("task.delay loop detected (more than " .. tostring(maxPasses or 20) .. " passes)")
+		end
+		local pending = taskDelayQueue
+		taskDelayQueue = {}
+		for _, fn in pending do
+			fn()
+		end
 	end
 end
 
@@ -783,6 +1040,9 @@ M.UDim = UDim
 M.UDim2 = UDim2
 M.CFrame = CFrame
 M.task = task
+M.BrickColor = BrickColor
+M.NumberRange = NumberRange
+M.Rect = Rect
 M.fsApi = {
 	isfile = isfile,
 	readfile = readfile,

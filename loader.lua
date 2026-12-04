@@ -88,6 +88,8 @@ local MODULES = {
 	"src/features/protection.lua",
 	"src/features/interaction.lua",
 	"src/features/misc.lua",
+	"src/features/dex_core.lua",
+	"src/features/dex_ui.lua",
 	"src/features/dex.lua",
 	"src/features/reviz.lua",
 	"src/features/shattervast.lua",

@@ -14,7 +14,7 @@ M.runDeferred()
 
 local ModMenu = M.ModMenu
 assert(type(ModMenu) == "table", "ModMenu global missing")
-assert(ModMenu.Version == "0.7.1", "version: " .. tostring(ModMenu.Version))
+assert(ModMenu.Version == "0.8.1", "version: " .. tostring(ModMenu.Version))
 assert(type(ModMenu.State) == "table", "State missing")
 assert(type(ModMenu.Actions) == "table", "Actions missing")
 assert(type(ModMenu.Commands) == "table", "Commands missing")
@@ -40,7 +40,7 @@ local okHelp, helpOut = ModMenu.Commands.run("help fly", { record = false })
 assert(okHelp and string.find(helpOut, "fly", 1, true), "help fly failed")
 
 local okVersion, versionOut = ModMenu.Commands.run("version", { record = false })
-assert(okVersion and string.find(versionOut, "Sakura Mod Menu 0.7.1", 1, true), "version command failed")
+assert(okVersion and string.find(versionOut, "Sakura Mod Menu 0.8.1", 1, true), "version command failed")
 
 -- New 0.7.0 commands: waypoint store, player utilities, ESP settings, server.
 local okWay, wayOut = ModMenu.Commands.run("waypoints", { record = false })

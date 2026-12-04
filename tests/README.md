@@ -18,24 +18,28 @@ python tests/run_tests.py
 The runner:
 
 1. stages `src/core/{state,actions,waypoints,players,config,commands,keybinds}.lua`,
-   `dist/ModMenu.lua` and `loader.lua` into `tests/.build/` (appending
-   `return true`, because Luau's `require` needs a return value; the loader
-   already returns), with a prelude that installs the mock environment;
+   `src/features/dex_core.lua`, `dist/ModMenu.lua` and `loader.lua` into
+   `tests/.build/` (appending `return true`, because Luau's `require` needs a
+   return value; the loader already returns), with a prelude that installs the
+   mock environment;
 2. runs every `tests/test_*.lua` in a fresh process;
 3. if `luau-compile` sits next to `luau`, compiles `dist/ModMenu.lua` and
    `loader.lua` with `--null` as a syntax/compile check;
 4. removes `tests/.build/` again unless `--keep` is passed.
 
 `tests/harness.lua` is the core mock: in-memory `writefile`/`readfile` (with a
-switch to simulate a full disk), `Enum.KeyCode`, `Color3`/`Vector3`/`UDim2`,
-`task`, a fake `UserInputService` signal and notification capture.
+switch to simulate a full disk), realistic Enum objects (`EnumType` is an Enum,
+not a string), rotation-aware `CFrame`, `Color3`/`Vector2`/`Vector3`/`UDim2`/
+`BrickColor`/`NumberRange`/`Rect`, bounded `task.defer`/`task.delay` queues, a
+fake `UserInputService` signal and notification capture.
 `tests/roblox_mock.lua` is the richer bundle mock: parented Instances with
-attributes and property/child signals, a real character + Humanoid + root part,
-PlayerGui/CoreGui, `Workspace` parts and Terrain, a controllable `HttpGet`, and
-swappable fake payloads for Dex/Reviz/ShatterVast. `tests/json.lua` is a small
-encoder/decoder for the config round-trip.
+attributes and property/child/descendant signals, base-class-aware `IsA`, a real
+character + Humanoid + root part, PlayerGui/CoreGui, `Workspace` parts and
+Terrain, a controllable `HttpGet`, bounded timers, and swappable fake payloads
+for Reviz/ShatterVast. Dex is native and tested through the real bundle.
+`tests/json.lua` is a small encoder/decoder for the config round-trip.
 
-Coverage (101 checks):
+Coverage (127 checks):
 
 - `test_commands.lua` – tokenizer (quotes/escapes), `&&` chaining, case/alias
   lookup, typed argument validation, unknown-command suggestions, failure
@@ -59,10 +63,23 @@ Coverage (101 checks):
   keybind normalisation collisions, current-place waypoint cap priority.
 - `test_loader.lua` (0.7.1) – module-aware fetch failure for an optional
   module, and clean abort on a core module failure.
-- `test_payloads.lua` (0.7.1) – Dex/Reviz/ShatterVast never destroy foreign
-  generic-named GUIs (PlayerGui `MainMenu`/`Intro`/`Window`/`Context`/
-  `CommandBar`/`Notification`/`InfoGUIv2`), lazy/adopted GUI cleanup, and
-  failed payload loads clearing + syncing their toggles.
+- `test_dex_core.lua` (0.8.1) – service discovery including later/dynamic
+  services, lazy tree population, expand/collapse, selection -> properties,
+  property filtering, every documented search mode (`/isa` base classes,
+  `/remotes`, `/bindables`, `/scripts`, `/services`, `/players`, `/rad`,
+  `/class`, `/name`, text/whitespace), invalid radius errors, traversal/row
+  caps, live-shaped enum resolution, constructor/display round trips,
+  long/escaped strings, CFrame rotation preservation, per-type editability,
+  map/list/empty `getproperties` merging, and cached `/rad` root reads.
+- `test_payloads.lua` (0.8.1) – the native Dex window opens, exposes later
+  services, selects/edits properties, searches, reopens without stacking,
+  preserves selection by Instance identity across refresh, preserves a focused
+  editor and Properties scroll position during auto refresh, filters its own
+  and the menu's GUI descendant events, avoids refreshing collapsed branches,
+  caps rendered rows with a truncation status, tolerates malformed Dex handles,
+  clears its toggle on failure and never destroys foreign generic-named GUIs
+  (PlayerGui `MainMenu`/`Intro`/`Window`/`Context`/`CommandBar`/`Notification`/
+  `InfoGUIv2`). Reviz/ShatterVast ownership and failure paths remain covered.
 - `test_features.lua` (0.7.1) – idempotent fly/float movers, PlatformStand
   snapshot across respawn, FOV reapply on respawn/camera swap, workspace
   visibility state/touched/widget reset, click-delete per-part restore,

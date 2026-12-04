@@ -25,7 +25,7 @@ local CONFIG_PATH = "ModMenuConfig.json"
 local REPO_BASE = "https://raw.githubusercontent.com/scr1ptyureishirayukimikotofujiwarasayo/robloxsakuramodmenu/main/"
 
 local SCHEMA = 3
-local MENU_VERSION = ModMenu.Version or "0.7.1"
+local MENU_VERSION = ModMenu.Version or "0.8.1"
 
 local MAX_TOGGLES = 256
 local MAX_NUMBERS = 256

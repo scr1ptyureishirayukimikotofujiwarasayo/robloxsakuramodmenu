@@ -18,12 +18,53 @@ Harness.inputHandlers = {}
 
 local enumMt = {
 	__tostring = function(self)
-		return self.Name
+		local typeName = self.EnumType and self.EnumType.Name or "Enum"
+		return "Enum." .. tostring(typeName) .. "." .. tostring(self.Name)
 	end,
 }
 
-local function enumItem(enumType, name, value)
-	return setmetatable({ Name = name, Value = value, EnumType = enumType, __enumItem = true }, enumMt)
+-- Real EnumItems expose an Enum object in .EnumType (not a string). The Enum
+-- object supports name indexing plus GetEnumItems(); keep the mock the same
+-- shape so the explorer's resolution code is exercised, not worked around.
+local enumTypes = {}
+local function newEnum(typeName, preset)
+	local enum = { Name = typeName, __enumType = true }
+	local items = {}
+	local byName = {}
+	local known = {}
+	for _, name in preset or {} do
+		known[name] = true
+	end
+	function enum:GetEnumItems()
+		local out = {}
+		for index, item in items do
+			out[index] = item
+		end
+		return out
+	end
+	setmetatable(enum, {
+		__index = function(self, key)
+			if type(key) ~= "string" or not known[key] then
+				return nil
+			end
+			local item = byName[key]
+			if item then
+				return item
+			end
+			item = setmetatable({ Name = key, Value = #items + 1, EnumType = self, __enumItem = true }, enumMt)
+			items[#items + 1] = item
+			byName[key] = item
+			return item
+		end,
+		__tostring = function(self)
+			return "Enum." .. tostring(self.Name)
+		end,
+	})
+	enumTypes[#enumTypes + 1] = enum
+	for _, name in preset or {} do
+		local _ = enum[name] -- force the lazy __index to create the item
+	end
+	return enum
 end
 
 local keyOrder = {
@@ -79,36 +120,39 @@ local keyOrder = {
 	"Three",
 }
 
-local keyMap = {}
+local keyEnum = newEnum("KeyCode", keyOrder)
+local keyMap = keyEnum
 for index, name in keyOrder do
-	keyMap[name] = enumItem("KeyCode", name, index)
-end
-function keyMap.GetEnumItems(_self)
-	local items = {}
-	for _, name in keyOrder do
-		table.insert(items, keyMap[name])
-	end
-	return items
+	keyMap[name].Value = index
 end
 
 Enum = {
-	KeyCode = keyMap,
-	UserInputType = {
-		MouseButton1 = enumItem("UserInputType", "MouseButton1", 1),
-		MouseMovement = enumItem("UserInputType", "MouseMovement", 2),
-		Touch = enumItem("UserInputType", "Touch", 3),
-	},
-	AutomaticSize = { Y = enumItem("AutomaticSize", "Y", 2) },
-	SortOrder = { LayoutOrder = enumItem("SortOrder", "LayoutOrder", 2) },
-	TextXAlignment = { Left = enumItem("TextXAlignment", "Left", 1), Right = enumItem("TextXAlignment", "Right", 2) },
-	TextYAlignment = { Top = enumItem("TextYAlignment", "Top", 1) },
-	TextTruncate = { AtEnd = enumItem("TextTruncate", "AtEnd", 2) },
-	CoreGuiType = setmetatable({}, {
-		__index = function(_, name)
-			return enumItem("CoreGuiType", name, 1)
-		end,
-	}),
+	KeyCode = keyEnum,
+	UserInputType = newEnum("UserInputType", { "MouseButton1", "MouseMovement", "Touch" }),
+	AutomaticSize = newEnum("AutomaticSize", { "Y" }),
+	SortOrder = newEnum("SortOrder", { "LayoutOrder" }),
+	TextXAlignment = newEnum("TextXAlignment", { "Left", "Right" }),
+	TextYAlignment = newEnum("TextYAlignment", { "Top", "Center" }),
+	TextTruncate = newEnum("TextTruncate", { "AtEnd" }),
+	CoreGuiType = newEnum("CoreGuiType", { "All", "PlayerList", "Health" }),
+	Material = newEnum("Material", { "Plastic", "Wood", "Neon", "Glass", "Metal", "Air" }),
+	Font = newEnum("Font", { "SourceSans", "Gotham", "GothamBold" }),
+	ZIndexBehavior = newEnum("ZIndexBehavior", { "Sibling", "Global" }),
+	ScaleType = newEnum("ScaleType", { "Stretch", "Slice", "Crop" }),
+	EasingStyle = newEnum("EasingStyle", { "Linear", "Quad", "Quart", "Back" }),
+	EasingDirection = newEnum("EasingDirection", { "In", "Out" }),
+	HumanoidStateType = newEnum("HumanoidStateType", { "Running", "Freefall", "GettingUp", "Physics" }),
+	QualityLevel = newEnum("QualityLevel", { "Automatic", "Level01" }),
+	RaycastFilterType = newEnum("RaycastFilterType", { "Exclude", "Include" }),
+	ActuatorRelativeTo = newEnum("ActuatorRelativeTo", { "Attachment0", "World" }),
 }
+function Enum.GetEnums()
+	local out = {}
+	for index, enum in enumTypes do
+		out[index] = enum
+	end
+	return out
+end
 
 function typeof(value)
 	if type(value) == "table" then
@@ -116,31 +160,86 @@ function typeof(value)
 			return "EnumItem"
 		elseif value.__color then
 			return "Color3"
-		elseif value.__vector then
+		elseif value.__vector2 then
+			return "Vector2"
+		elseif value.__vector or value.__vector3 then
 			return "Vector3"
+		elseif value.__udim then
+			return "UDim"
 		elseif value.__udim2 then
 			return "UDim2"
+		elseif value.__cframe then
+			return "CFrame"
+		elseif value.__brickColor then
+			return "BrickColor"
+		elseif value.__numberRange then
+			return "NumberRange"
+		elseif value.__rect then
+			return "Rect"
+		elseif value.__instance then
+			return "Instance"
 		end
 	end
 	return type(value)
 end
 
-Color3 = {}function Color3.new(r, g, b)
+Color3 = {}
+function Color3.new(r, g, b)
 	return { R = r or 0, G = g or 0, B = b or 0, __color = true }
 end
 function Color3.fromRGB(r, g, b)
 	return Color3.new((r or 0) / 255, (g or 0) / 255, (b or 0) / 255)
 end
 
+Vector2 = {}
+function Vector2.new(x, y)
+	return { X = x or 0, Y = y or 0, __vector2 = true }
+end
+Vector2.zero = Vector2.new(0, 0)
+
+local vectorMt = {}
+vectorMt.__index = function(self, key)
+	if key == "Magnitude" then
+		return math.sqrt(self.X * self.X + self.Y * self.Y + self.Z * self.Z)
+	elseif key == "Unit" then
+		local magnitude = math.sqrt(self.X * self.X + self.Y * self.Y + self.Z * self.Z)
+		if magnitude == 0 then
+			return Vector3.new(0, 0, 0)
+		end
+		return Vector3.new(self.X / magnitude, self.Y / magnitude, self.Z / magnitude)
+	elseif key == "Lerp" then
+		return function(a, b, alpha)
+			return Vector3.new(
+				a.X + (b.X - a.X) * alpha,
+				a.Y + (b.Y - a.Y) * alpha,
+				a.Z + (b.Z - a.Z) * alpha
+			)
+		end
+	end
+	return nil
+end
+vectorMt.__add = function(a, b)
+	return Vector3.new(a.X + b.X, a.Y + b.Y, a.Z + b.Z)
+end
+vectorMt.__sub = function(a, b)
+	return Vector3.new(a.X - b.X, a.Y - b.Y, a.Z - b.Z)
+end
+vectorMt.__mul = function(a, b)
+	if type(b) == "number" then
+		return Vector3.new(a.X * b, a.Y * b, a.Z * b)
+	end
+	return Vector3.new(a.X * b.X, a.Y * b.Y, a.Z * b.Z)
+end
+
 Vector3 = {}
 function Vector3.new(x, y, z)
-	return { X = x or 0, Y = y or 0, Z = z or 0, __vector = true }
+	return setmetatable({ X = x or 0, Y = y or 0, Z = z or 0, __vector3 = true }, vectorMt)
 end
 Vector3.zero = Vector3.new(0, 0, 0)
 
 UDim = {}
 function UDim.new(scale, offset)
-	return { Scale = scale or 0, Offset = offset or 0 }
+	return { Scale = scale or 0, Offset = offset or 0, __udim = true }
 end
 UDim2 = {}
 function UDim2.new(xs, xo, ys, yo)
@@ -153,17 +252,101 @@ function UDim2.fromScale(x, y)
 	return UDim2.new(x, 0, y, 0)
 end
 
-CFrame = {}
-function CFrame.new(x, y, z)
-	if type(x) == "table" then
-		return { Position = x, __cframe = true }
+BrickColor = {}
+function BrickColor.new(value)
+	if type(value) == "number" then
+		return { Name = "Brick" .. tostring(value), Number = value, __brickColor = true }
 	end
-	return { Position = Vector3.new(x, y, z), __cframe = true }
+	return { Name = tostring(value or "Medium stone grey"), Number = 194, __brickColor = true }
 end
 
--- Luau task scheduler: timers never fire during these tests; defer runs when
--- the harness asks. This keeps test output deterministic.
+NumberRange = {}
+function NumberRange.new(minimum, maximum)
+	return { Min = minimum or 0, Max = maximum or minimum or 0, __numberRange = true }
+end
+
+Rect = {}
+function Rect.new(minX, minY, maxX, maxY)
+	return {
+		Min = Vector2.new(minX or 0, minY or 0),
+		Max = Vector2.new(maxX or 0, maxY or 0),
+		__rect = true,
+	}
+end
+
+-- CFrame mock with a real 3x3 rotation matrix, so CFrame position edits can be
+-- checked for rotation preservation.
+local IDENTITY_ROTATION = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }
+local cframeMt = {}
+
+local function rotationMul(a, b)
+	return {
+		a[1] * b[1] + a[2] * b[4] + a[3] * b[7],
+		a[1] * b[2] + a[2] * b[5] + a[3] * b[8],
+		a[1] * b[3] + a[2] * b[6] + a[3] * b[9],
+		a[4] * b[1] + a[5] * b[4] + a[6] * b[7],
+		a[4] * b[2] + a[5] * b[5] + a[6] * b[8],
+		a[4] * b[3] + a[5] * b[6] + a[6] * b[9],
+		a[7] * b[1] + a[8] * b[4] + a[9] * b[7],
+		a[7] * b[2] + a[8] * b[5] + a[9] * b[8],
+		a[7] * b[3] + a[8] * b[6] + a[9] * b[9],
+	}
+end
+
+local function rotationApply(rotation, vector)
+	return Vector3.new(
+		rotation[1] * vector.X + rotation[2] * vector.Y + rotation[3] * vector.Z,
+		rotation[4] * vector.X + rotation[5] * vector.Y + rotation[6] * vector.Z,
+		rotation[7] * vector.X + rotation[8] * vector.Y + rotation[9] * vector.Z
+	)
+end
+
+local function makeCFrame(position, rotation)
+	return setmetatable({ Position = position, _rot = rotation, __cframe = true }, cframeMt)
+end
+
+cframeMt.__index = function(self, key)
+	if key == "Rotation" then
+		return makeCFrame(Vector3.zero, self._rot)
+	elseif key == "X" then
+		return self.Position.X
+	elseif key == "Y" then
+		return self.Position.Y
+	elseif key == "Z" then
+		return self.Position.Z
+	elseif key == "LookVector" then
+		return rotationApply(self._rot, Vector3.new(0, 0, -1))
+	end
+	return nil
+end
+
+cframeMt.__mul = function(a, b)
+	if type(b) == "table" and b.__cframe then
+		return makeCFrame(a.Position + rotationApply(a._rot, b.Position), rotationMul(a._rot, b._rot))
+	elseif type(b) == "table" and b.__vector3 then
+		return a.Position + rotationApply(a._rot, b)
+	end
+	return nil
+end
+
+CFrame = {}
+function CFrame.new(a, b, c, d, e, f, g, h, i, j, k, l)
+	if type(a) == "table" and a.__cframe then
+		return makeCFrame(a.Position, a._rot)
+	elseif type(a) == "table" then
+		return makeCFrame(a, IDENTITY_ROTATION)
+	elseif d ~= nil then
+		return makeCFrame(Vector3.new(a, b, c), { d, e, f, g, h, i, j, k, l })
+	end
+	return makeCFrame(Vector3.new(a, b, c), IDENTITY_ROTATION)
+end
+CFrame.identity = CFrame.new(0, 0, 0)
+
+-- Luau task scheduler: timers are queued and only fire when the harness asks,
+-- so tests terminate deterministically. runDelayed() is bounded: a debounce
+-- handler that keeps scheduling itself fails loudly instead of looping forever.
 local deferred = {}
+local delayed = {}
 task = {
 	spawn = function(fn, ...)
 		return fn(...)
@@ -171,7 +354,8 @@ task = {
 	defer = function(fn, ...)
 		table.insert(deferred, { fn = fn, args = { ... } })
 	end,
-	delay = function()
+	delay = function(_seconds, fn, ...)
+		table.insert(delayed, { fn = fn, args = { ... } })
 		return nil
 	end,
 	wait = function()
@@ -182,7 +366,28 @@ function Harness.runDeferred()
 	local pending = deferred
 	deferred = {}
 	for _, item in pending do
-		pcall(item.fn, table.unpack(item.args))
+		local ok, err = pcall(item.fn, table.unpack(item.args))
+		if not ok then
+			error(err, 0)
+		end
+	end
+end
+function Harness.runDelayed(maxPasses)
+	local passes = 0
+	while #delayed > 0 do
+		passes += 1
+		if passes > (maxPasses or 20) then
+			delayed = {}
+			error("task.delay loop detected (more than " .. tostring(maxPasses or 20) .. " passes)")
+		end
+		local pending = delayed
+		delayed = {}
+		for _, item in pending do
+			local ok, err = pcall(item.fn, table.unpack(item.args))
+			if not ok then
+				error(err, 0)
+			end
+		end
 	end
 end
 
@@ -336,10 +541,14 @@ Harness.Enum = Enum
 Harness.typeof = typeof
 Harness.warn = warn
 Harness.Color3 = Color3
+Harness.Vector2 = Vector2
 Harness.Vector3 = Vector3
 Harness.UDim = UDim
 Harness.UDim2 = UDim2
 Harness.CFrame = CFrame
+Harness.BrickColor = BrickColor
+Harness.NumberRange = NumberRange
+Harness.Rect = Rect
 Harness.task = task
 Harness.fsApi = {
 	isfile = isfile,

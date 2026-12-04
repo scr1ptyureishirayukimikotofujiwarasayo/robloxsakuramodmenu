@@ -1,4 +1,4 @@
-# Mod Menu 0.7.1
+# Mod Menu 0.8.1
 
 Client-side Roblox mod menu generated from the supplied source files.
 
@@ -9,7 +9,8 @@ Client-side Roblox mod menu generated from the supplied source files.
 - `build.py` - rebuilds the bundle from `src/*.lua` (`python build.py [version]`).
 - `loader.lua` - fetches and runs each module from this repository.
 - `tests/` - offline Luau tests for the command/config/actions/keybind core (see `tests/README.md`).
-- `docs/` - usage notes.
+- `docs/` - usage notes; `docs/DEX.md` documents the 0.8.1 explorer and the
+  local Dex++ reference/provenance.
 
 ## Usage
 
@@ -107,7 +108,7 @@ The menu is organised into tabs. What each one currently does:
   single-frame moves larger than the slider) and `Player Guard` (while AFK, escapes away
   from any player that comes near - see Notes). The menu's own teleports are exempted
   through an internal bypass window.
-- **Utility** - Dex Explorer, SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
+- **Utility** - Dex Explorer (native 0.8.1 tree/Properties/search, no remote payload), SakuraVibes999's Reviz Admin, Grac3Haz3Lion's ShatterVast Admin, Click Teleport, Save / Load Position, Workspace Visibility,
   Restore Workspace, Click Delete (reversible), Lock Workspace, Tool Grabber, Tool Reach,
   plus `Interactions` (`Auto Click Detectors` and `Auto Touch Parts`) and diagnostics
   (`FE Check`, `Player Info`).
@@ -138,9 +139,10 @@ The menu is organised into tabs. What each one currently does:
   authoritative values (currency, health, server-side positions) cannot be
   permanently changed, and anti-cheat can rubber-band client teleports.
   Config/keybind writes require an executor that exposes `writefile`.
-  The optional Dex/Reviz/ShatterVast toggles still load their own remote
-  payloads through the executor - that is separate from the command parser,
-  which only matches registered commands and never evaluates input.
+  Reviz/ShatterVast still load their own remote payloads through the executor.
+  Dex is self-contained since 0.8.0 and does not download code or the Roblox API
+  dump; that is separate from the command parser, which only matches registered
+  commands and never evaluates input.
 - **UI:** the menu uses a sakura-pink theme with animated switch toggles,
   slider thumbs with value labels, an animated active-tab indicator, tweened
   hover/press feedback, open/close scale animation, and in-game notifications
@@ -224,9 +226,106 @@ The menu is organised into tabs. What each one currently does:
   is swapped in when the fetch finishes. If `getcustomasset` is unavailable it falls back to
   the uploaded decal id in `BACKGROUND_ASSET_ID` (`src/ui/menu.lua`), then to a solid themed
   background.
-- **Remote assets:** every download (loader, Dex / Reviz / ShatterVast payloads, background image)
-  uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change that
-  single value instead of editing each feature file.
+- **Remote assets:** every remaining download (loader, Reviz / ShatterVast payloads, background
+  image) uses `ModMenu.Config.repoBase` in `src/core/config.lua`. If the repository moves, change
+  that single value instead of editing each feature file. Dex no longer downloads a payload.
+- **Dex Explorer (0.8.1):** self-contained `src/features/dex_core.lua` +
+  `dex_ui.lua`. The old root `dex.lua` was an embedded Dex 2.x payload that
+  fetched the Roblox API dump and ReflectionMetadata at runtime, which is why
+  Properties could be blank. The new tree discovers services from the reference
+  order plus the live DataModel (including later services), supports plain /
+  `/isa` / `/remotes` / `/bindables` / `/scripts` / `/services` / `/players` /
+  `/rad` / `/class` / `/name` search, selection, expand/collapse, refresh and a
+  filterable Properties pane. Editing is type-aware and guarded. If the executor
+  exposes `getproperties`, that list is used; otherwise a curated per-class
+  fallback is shown. See `docs/DEX.md` for provenance, limits and the exact
+  lifecycle/ownership rules.
+
+## What's new in 0.8.1
+
+Dex correctness/hardening release. All 96 commands keep their public behaviour.
+
+- **Live refresh isolation:** `DescendantAdded`/`DescendantRemoving` handlers
+  ignore the Dex GUI and the Sakura menu GUI, never schedule a refresh from
+  their own render, and invalidate only the nearest cached branch. Changes in
+  collapsed/untouched branches wait for lazy expansion instead of rebuilding the
+  whole tree; direct changes under an expanded node still update immediately.
+- **Enums:** real `EnumItem.EnumType` objects are resolved through protected
+  indexing, `GetEnumItems()` and `tostring` fallbacks. Case-insensitive item
+  names and qualified `Enum.Type.Item` text both work; the bundled mocks now use
+  realistic Enum objects instead of string types.
+- **Editing fidelity:** descriptors carry a separate `EditText` (`Color3` hex,
+  bare full-precision Vector2/3, UDim/UDim2 components, raw untruncated strings,
+  CFrame position). `ValueText` remains the display form. Parsing accepts both,
+  decodes quoted escapes/control characters, and CFrame position edits preserve
+  the full rotation.
+- **Selection/refresh:** selection is keyed by Instance identity, so a refresh
+  or filter cannot lose the selected object or its property pane. Auto refresh
+  leaves a focused in-progress property editor alone, and the Properties
+  `CanvasPosition` survives same-instance renders/filters.
+- **Editability:** read-only rules are per property/type rather than global name
+  blocks. `ImageLabel.Image`, `Decal.Texture`, `Sound.SoundId`, `WorldPivot` and
+  assembly velocities are editable; `Script.Source`, `MeshPart.MeshId`, derived
+  and instance-valued fields stay read-only, and unsupported types are marked
+  read-only with a reason instead of exposing failing boxes. BrickColor,
+  NumberRange and Rect gained safe editors.
+- **Search/scale:** `/rad` caches the local root position once per search,
+  reports invalid/non-negative-radius errors, `/isa` resolves base classes
+  case-insensitively, whitespace is the normal all-filter, and every documented
+  mode (`/remotes`, `/bindables`, `/scripts`, `/services`, `/players`, `/rad`,
+  `/class`, `/name`, `/isa`, text) is covered. Rendered tree rows are capped
+  (500 by default) with an explicit "showing first N of M" status.
+- **Properties plumbing:** executor `getproperties` handles maps, lists and
+  empty results, drops functions/signals, and merges with the curated fallback.
+  Parsing and writes are pcall-guarded through one UI `setProperty` path;
+  tree/item caches use weak keys.
+- **Dex lifecycle:** `Dex.isOpen` tolerates malformed handles and falls back to
+  a handle's Root/parent chain.
+- **Tests:** 127 focused checks (12 new regression groups) plus the 96-command
+  smoke test and Luau compile checks. Mocks now exercise realistic enum/CFrame
+  types, descendant signals and bounded `task.delay` draining.
+- **Version:** 0.8.1 across `state.lua`, `build.py`, `config.lua`, docs and
+  `dist/ModMenu.lua`.
+
+## What's new in 0.8.0
+
+Dex repair/upgrade release. All 96 commands keep their public behaviour.
+
+- **Dex rebuilt:** replaced the runtime-loaded Dex 2.x payload with a native,
+  self-contained explorer. Service discovery now includes Workspace, Players,
+  CoreGui, CorePackages, Lighting, MaterialService, NetworkClient,
+  PlatformLibraries, ReplicatedFirst/Storage, ServerScriptService/Storage,
+  StarterGui/Pack/Player, Teams, SoundService, TextChatService, Chat,
+  VoiceChatService, LocalizationService, TestService and later/dynamic services.
+- **Tree/selection:** lazy child population, expand/collapse, expand/collapse
+  selected, refresh, selected-node highlighting, debounced live descendant
+  refresh, and path display.
+- **Search:** text plus `/isa`, `/remotes`, `/bindables`, `/scripts`, `/services`,
+  `/players`, `/rad`, `/class` and `/name`; search shows ancestors, reports
+  errors/no matches and caps traversal so huge CoreGui/CorePackages trees do not
+  freeze the client.
+- **Properties:** executor `getproperties` when available, curated fallback
+  otherwise; case-insensitive filtering by name/value/category; category headers;
+  attributes; read-only markers. Safe typed editing for booleans, numbers,
+  strings, enums, Color3, Vector2/Vector3, UDim/UDim2, CFrame and attributes;
+  `ClassName`, `Parent`, source/asset IDs, absolute fields and identity fields
+  are refused.
+- **Lifecycle/ownership:** serialized generation-guarded mounts, failure toggle
+  sync, debounced live updates, and attribute-only cleanup
+  (`ModMenuDexOwned`) under `gethui`/CoreGui/PlayerGui. Generic foreign GUI names
+  are never swept.
+- **Reference/provenance:** local `dex++/out.lua` (Dex++ 3.0 by Chillz) was
+  inspected read-only as the visual/interaction reference; it is not fetched,
+  executed during build/tests or redistributed. See `docs/DEX.md`.
+- **Tests:** new `tests/test_dex_core.lua` (service/later-service population,
+  tree/expand, selection->Properties, property filter, search filters, editing
+  guards, attributes, paths/icons) and rewritten bundle payload tests (native
+  window, later services, selection/edit, search, reopen, failure toggle, foreign
+  GUI ownership). Full suite: 115 focused checks + bundle smoke test + Luau
+  compile checks.
+- **Version:** 0.8.0 across `state.lua`, `build.py`, `config.lua`, docs and
+  `dist/ModMenu.lua`; build/loader order now includes `dex_core` and `dex_ui`
+  before `dex`.
 
 ## What's new in 0.7.1
 
