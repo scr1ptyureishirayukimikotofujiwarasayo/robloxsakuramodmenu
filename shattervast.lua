@@ -21,6 +21,16 @@ gsCoreGui = game:GetService("CoreGui")
 gsTween = game:GetService("TweenService")
 gsHttp = game:GetService("HttpService")
 
+-- Ownership marker for every ScreenGui this script creates. The unload hook
+-- only destroys tagged GUIs so a game's own "Notification"/"Intro" is safe.
+local function newOwnedScreenGui()
+	local gui = Instance.new("ScreenGui")
+	pcall(function()
+		gui:SetAttribute("ShatterVastOwned", true)
+	end)
+	return gui
+end
+
 LP = gsPlayers.LocalPlayer
 Mouse = LP:GetMouse()
 
@@ -261,8 +271,13 @@ function RocketPropulsion(maxthrust,maxspeed,thrustp,targetplr,name)
 	return l
 end
 function createIntro(style, msg, length)
-	if gsCoreGui:FindFirstChild("Notification") then
-		gsCoreGui:FindFirstChild("Notification"):Destroy()
+	local oldNotification = gsCoreGui:FindFirstChild("Notification")
+	if oldNotification then
+		local owned = false
+		pcall(function()
+			owned = oldNotification:GetAttribute("ShatterVastOwned") == true
+		end)
+		if owned then oldNotification:Destroy() end
 	end
 	local info = "http://www.roblox.com/asset/?id=1281284684"
 	local warning = "http://www.roblox.com/asset/?id=1281286925"
@@ -271,7 +286,7 @@ function createIntro(style, msg, length)
 	elseif style == "warning" then
 		style = warning
 	end
-	local Notification = Instance.new("ScreenGui")
+	local Notification = newOwnedScreenGui()
 	local Frame = Instance.new("Frame")
 	local TextLabel = Instance.new("TextLabel")
 	local IMAGE = Instance.new("ImageLabel")
@@ -299,7 +314,7 @@ function createIntro(style, msg, length)
 	IMAGE.Size = UDim2.new(0, 50, 0, 50)
 	IMAGE.Position = UDim2.new(0.1, 0, 0, 0)
 	IMAGE.Image = style
-	local Intro = Instance.new("ScreenGui")
+	local Intro = newOwnedScreenGui()
 	local Frame2 = Instance.new("Frame")
 	local IMAGE2 = Instance.new("ImageLabel")
 	Intro.Name = "Intro"
@@ -328,8 +343,13 @@ function createIntro(style, msg, length)
 	Notification:Destroy()
 end
 function Notification(style, msg, length)
-	if gsCoreGui:FindFirstChild("Notification") then
-		gsCoreGui:FindFirstChild("Notification"):Destroy()
+	local oldNotification = gsCoreGui:FindFirstChild("Notification")
+	if oldNotification then
+		local owned = false
+		pcall(function()
+			owned = oldNotification:GetAttribute("ShatterVastOwned") == true
+		end)
+		if owned then oldNotification:Destroy() end
 	end
 	local info = "http://www.roblox.com/asset/?id=1281284684"
 	local warning = "http://www.roblox.com/asset/?id=1281286925"
@@ -338,7 +358,7 @@ function Notification(style, msg, length)
 	elseif style == "warning" then
 		style = warning
 	end
-	local Notification = Instance.new("ScreenGui")
+	local Notification = newOwnedScreenGui()
 	local Frame = Instance.new("Frame")
 	local TextLabel = Instance.new("TextLabel")
 	local IMAGE = Instance.new("ImageLabel")
@@ -403,7 +423,7 @@ function complimentplr(player)
 	sendChat(plrName..Compliments[math.random(1, #Compliments)])
 end
 function createINFO(player)
-	local InfoGUIv2 = Instance.new("ScreenGui")
+	local InfoGUIv2 = newOwnedScreenGui()
 	local Frame = Instance.new("Frame")
 	local Frame_2 = Instance.new("Frame")
 	local infoguiCLOSE = Instance.new("TextButton")
@@ -607,7 +627,7 @@ function clientSided()
 end
 searchCmds={"1 print [msg] - Prints a message to the developer console","2 warn [msg] - Warns a message to the developer console","3 sit - Makes you sit","4 god - Activates FE Godmode (breaks tools)","5 view [plr] - Changes your camera subject to another player","6 unview - Changes your camera back to your player","7 gravity [num] - Changes workspace gravity to [num]","8 ungravity - Reverts workspace gravity to game's default","9 goto [plr] - Teleports you to a player","10 fecheck - Checks whether the game is FE or not","11 lockws - Locks the whole workspace","12 unlockws - Unlocks the whole workspace","13 noclip - Allows you to walk through walls and other objects","14 clip - Stops noclip, can collide","15 follow [plr] / [num] - Makes you follow a player constantly, optional [num] for how far away to follow","16 unfollow - Stops you from following","17 fling [plr] / [pow] - Uses your character to fling a player, optional [pow] for how much power to put into the fling","18 unfling - Stops you from flinging","19 trail [plr] / [num] - Makes you trail (walk infront) of a player constantly, optional [num] for how far away to trail","20 untrail - Stops you from trailing","21 annoy [plr] - Loop teleports you to the player","22 unannoy - Stops loop teleporting you","23 reset - Resets your character","24 grespawn - Respawns your character, best for use after FE godmode","25 respawn - Respawns your character, best to use if grespawn fails to work","26 speed // ws [num] - Changes your walkspeed (speed or ws) to [num]","27 jumppower // jp [num] - Changes your jumppower (jumppower or jp) to [num]","28 hipheight // hh [num] - Changes your hipheight (hipheight or hh) to [num]","29 default - Changes your walkspeed, jumppower and hipheight back to normal","30 credits - Displays admin credits (by illremember#3799)","31 attach [plr] - Attaches you to a player, tool required","32 fly / [speed] - Enables fly, optional [speed] for how fast to fly","33 unfly - Disables fly","34 kill [plr] - Kills a player, tool required","35 bring [plr] - Brings a player, tool required","36 naked - Displays avatar body colours","37 nolimbs - Deletes all your arms and legs","38 noarms - Deletes both your arms","39 nolegs - Deletes both your legs","40 antikick [on/off] - Blocks all remotes for antikick when on, disables when off","41 blockremote [remote] / [service] - Blocks a remote from firing, optional [service] for where the remote is located","42 remotespy [on/off] - Prints all remotes to developer console when on when fired, stops printing when off","43 bang [plr] / [speed] - Bangs a player, optional [speed] to set animation adjust speed","44 unbang - Stops bang player","45 spam [msg] - Spams [msg] in chat","46 spamdelay [num] - Sets how long to wait in between spamming","47 unspam - Stops spamming","48 info [plr] - Creates GUI with information about player account, shows Account age, membership and account ID","49 age [plr] - Chats account age of player","50 invisible - Enables FE invisibility, by Timeless","51 walk [plr] - Begins to make you loop walk towards player","52 glitch [plr] / [num] - Glitches a player, tool required, optional [num] for strength of glitch","53 tp [plr] [plr] - Teleports a player to another player, tool required","54 givetool [plr] / [tool] - Gives your current equipped tool to player, optional [tool] to pick a tool by name from your inventory","55 givealltools [plr] - Gives all tools currently equipped and in inventory to player","56 blockhats - Removes mesh of all accessories","57 blocktool - Removes mesh of currently equipped tool","58 orbit [plr] - Begins to make you orbit around a player","59 unorbit - Stops you orbiting a player","60 pos - Shows your current position","61 savepos - Saves your current position","62 loadpos - Loads your current position from savepos","63 tppos [num] [num] [num] - Teleports you to position [num], [num], [num]","64 pmspam [plr] [msg] - Makes you spam a player's pm with [msg]","65 unpmspam - Stops spamming a player's pm","66 wsvis [num] - Changes all parts in workspace to [num] transparency","67 bringobj [obj] / [num] - Brings an object in the workspace to you, optional [num] for how far away to bring object","68 cbring [plr] - Brings a player to you constantly on client","69 uncbring - Stops bringing a player to you on client","70 cfreeze [plr] - Freezes a player on your client","71 uncfreeze / [plr] - Unfreezes a player on your cleint","72 unattach - Unattaches you from a player","73 reach [on/off] / [num] - Activates/Deactivates reach for currently equipped tool, optional [num] for how long the reach should be","74 droptool / [tool] - Drops a tool into the workspace, optional [tool] command for which tool to drop","75 drophats - Drops all your accessories into the workspace","76 hidecmdbar - Hides the command bar","77 showcmdbar - Shows the command bar","78 prefix [key] - Changes your prefix to [key] must be 1 character","79 removeinvis - Removes all invisible parts in workspace","80 removefog - Removes fog in lighting","81 animation [id/gui] / [speed] - Makes you play an animation with [id], optional [speed] for adjusting animation speed OR [gui] to open Energize animation GUI","82 btools - Gives you btools for deleting, copying and dragging (client side)","83 esp [plr] - Enables an esp for that player, credits to Infinite Yield","84 unesp / [plr] - Disables all esp, optional [plr] for disabling esp just for that player","85 dice - Chats you rolling a dice for 1, 2, 3, 4, 5 or 6","86 random [min] [max] - Chats you picking a random number between [min] and [max]","87 closegame - Shutsdown/closes your game","88 savetool / [tool] - Saves a tool to your player equipped, optional [tool] for which tool to save in your inventory","89 loadtool / [tool] - Loads a tool from your player, optional [tool] for which tool to load by name","90 savealltool - Saves all tools in your character/inventory","91 loadalltool - Loads all tools in your player saved tools","92 clicktp / [key] - Enables click teleport, optional [key] to set a key instead of clicking","93 clickdel / [key] - Enables click delete part, optional [key] to set a key instead of clicking","94 unclicktp - Disables clicktp","95 unclickdel - Disables clickdel","96 shutdown - Attempts a server shutdown","97 chatlogs - Opens up a chat log gui with options to print chat to developer console","98 stopadmin - Disables currently running admin completely","99 freecam / [speed] - Enables freecam (like flying but not in character), optional [speed] for how fast the freecam should go","100 unfreecam // unfc - Disables freecam","101 fctp [plr] - Teleports your freecam to player","102 gotofc - Teleports you to current freecam position","103 cmds - Opens up this GUI with commands","104 fullcredits - Shows full individual credits for all help with the admin","105 hotkey [key] [cmd] - Creates a hotkey that executes [cmd] when [key] is pressed","106 removehotkey [key] - Removes a hotkey with [key]","107 removeallhotkey - Removes all current hotkeys for commands","108 printhotkeys - Prints all current existing hotkeys","109 os [plr] - Chats the current OS of a player","110 spin [plr] - Makes you spin with a player, tool required","111 unspin - Stops you spinning a player/teleporting to a player","112 explorer - Loads DEX explorer","113 maxzoom [num] - Changes your maxzoom to number","114 stare [plr] - Makes you stare at another player","115 unstare [plr] - Makes you stop staring at player","116 tempgod - Enables temporary FE godmode, does not work on all games, does not break tools","117 void [plr] - Teleports you and a player to the void, requires a tool","118 freefall [plr] - Makes you and a player freefall to the ground","119 version - Shows current admin's version","120 shiftlockon - Enables shift lock if not enabled by game developer","121 copychat [plr] - Makes you copy the chat player says, use uncopychat to stop copying chat","122 newattach [plr] - Does not FE Godmode you, requires 2 tools, attaches you to player","123 newkill [plr] - Does not FE Godmode you, requires 2 tools, kills player","124 newbring [plr] - Does not FE Godmode you, requires 2 tools, brings player","125 spawn [ws/jp/hh/god] [num] - Sets your walkspeed/jumppower/hipheight to number whenever you respawn, or makes you FE Godded whenever you respawn","126 unspawn - Stops you spawning with stats set by "..commandPrefix.."spawn","127 autosavetool [on/off] - Auto saves your tools when you reset","128 beginbot / [mode] - Makes you a bot for other players, type just "..commandPrefix.."beginbot to print available modes","129 endbot / [mode] - Ends "..commandPrefix.."beginbot, optional [mode] to disable one mode only","130 stopsit - Disables your ability to sit","131 gosit - Enables your ability to sit","132 spawnpoint - Sets your spawnpoint for whenever you reset to where you are","133 nospawn - Removes your spawnpoint","134 chaterror - Creates a chat error, works best first time","135 bypass [on/off] - Changes certain commands like "..commandPrefix.."fly so they are not detected by most anti-exploits", "136 fixcam - Fixes your camera in case it breaks", "137 gotoobj [obj] - Teleports you to a part in the workspace, make sure you put the name properly!", "138 breakcam - Makes it so your camera can go through parts, fixed with "..commandPrefix.."fixcam", "139 inviscam - Makes it so your camera goes through parts and makes them transparent so your character is always visible, fixed with "..commandPrefix.."fixcam", "140 printobj / [key] - Prints the object's path clicked to developer console, optional [key] for key pressed instead of click", "141 unprintobj - Stops printobj from running", "142 hotkeyfc [goto/unfc] - If freecam is set as a hotkey, chooses whether to use unfreecam or gotofc when disabling through a hotkey", "143 carpet [plr] - Makes you a carpet for a player", "144 uncarpet - Stops carpet", "145 brickcreate [num] / [pos] [pos] [pos] - Creates [num] amount of bricks from accessories, wont work in all games, optional [pos] for position to create bricks", "146 uncopychat - Stops copying chat", "147 forward / [speed] - Makes you automatically move forward default speed is 1", "148 unforward - Stops you moving automatically forward from forward", "149 id [plr] - Makes you chat the user ID of the player", "150 spinhats / [pow] - Makes all your accessories begin to spin around! Credit to xFunnieuss.", "151 unspinhats - Stops spinhats from spinning accessories", "152 headless - Makes you headless, but cannot control your character after, use grespawn to reset", "153 savemap - Saves the current workspace/map", "154 loadmap - Loads map saved by savemap", "155 creatorid - Changes your user ID to the game creator's user ID", "156 gameid - Shows the game's ID", "157 delobj [obj] - Allows you to delete an object in the workspace by name", "158 glide [plr] / [speed] - Makes you glide towards a player, optional [speed] for the speed of gliding", "159 stutter [on/off] - Makes your character begin stuttering as you move", "160 platform - Creates a platform on your client that you can stand on, deletes in 20 seconds", "161 servertime - Gets the server time", "162 ride [plr] - Makes you ride a player's head", "163 unride [plr] - Makes you stop riding a player's head", "164 cmute [plr] - Client mutes a player, useful for muting spammers", "165 uncmute - Unmutes a player that has been cmuted", "166 hat [plr] - Makes you carpet a player, but on their head", "167 unhat - Stops hat from running", "168 chat [msg] - Makes you chat a string, useful for hotkeys", "169 rejoin - Rejoins the same server", "170 serverhop - Hops to a random other server in this game", "171 fov [num] - Sets your field of view, no number resets to 70", "172 fullbright - Full brightness, no shadows or fog", "173 unfullbright - Restores lighting after fullbright", "174 antiafk - Stops you from being kicked while idle", "175 unantiafk - Disables anti-afk", "176 re - Alternative to reset", "177 unload - Disables the admin completely (same as stopadmin)"}
 CMDS={"print [msg]","warn [msg]","sit","god","view [plr]","unview","gravity [num]","ungravity","goto [plr]","fecheck","lockws","unlockws","noclip","clip","follow [plr] / [num]","unfollow","fling [plr] / [pow]","unfling","trail [plr] / [num]","untrail","annoy [plr]","unannoy","reset","grespawn","respawn","speed // ws [num]","jumppower // jp [num]","hipheight // hh [num]","default","credits","attach [plr]","fly / [speed]","unfly","kill [plr]","bring [plr]","naked","nolimbs","noarms","nolegs","antikick [on/off]","blockremote [remote] / [service]","remotespy [on/off]","bang [plr] / [speed]","unbang","spam [msg]","spamdelay [num]","unspam","info [plr]","age [plr]","invisible","walk [plr]","glitch [plr] / [num]","tp [plr] [plr]","givetool [plr] / [tool]","givealltools [plr]","blockhats","blocktool","orbit [plr]","unorbit","pos","savepos","loadpos","tppos [num] [num] [num]","pmspam [plr] [msg]","unpmspam","wsvis [num]","bringobj [obj] / [num]","cbring [plr] / [num]","uncbring","cfreeze [plr]","uncfreeze / [plr]","unattach","reach [on/off] / [num]","droptool / [tool]","drophats","hidecmdbar","showcmdbar","prefix [key]","removeinvis","removefog","animation [id/gui] / [speed]","btools","esp [plr]","unesp / [plr]","dice","random [min] [max]","closegame","savetool / [tool]","loadtool / [tool]","savealltool","loadalltool","clicktp / [key]","clickdel / [key]","unclicktp","unclickdel","oof","chatlogs","stopadmin","freecam / [speed] // fc / [speed]","unfreecam // unfc","gotofc","cmds","fullcredits","hotkey [key] [cmd]","removehotkey [key]","removeallhotkey","printhotkeys","os [plr]","spin [plr]","unspin","fctp [plr]","explorer","maxzoom [num]","stare [plr]","unstare [plr]","tempgod","void [plr]","freefall [plr]","version","shiftlockon","copychat [plr]","newattach [plr]","newkill [plr]","newbring [plr]","spawn [ws/jp/hh/god] [num]","unspawn","autosavetool [on/off]","beginbot / [mode]","endbot / [mode]","stopsit","gosit","spawnpoint","nospawn","chaterror", "bypass [on/off]", "fixcam", "gotoobj [obj]", "breakcam", "inviscam", "printobj / [key]", "unprintobj", "hotkeyfc [goto/unfc]", "carpet [plr]", "uncarpet", "brickcreate [num] / [pos] [pos] [pos]", "uncopychat", "forward / [speed]", "unforward", "id [plr]", "spinhats / [pow]", "unspinhats", "headless", "savemap", "loadmap", "creatorid", "gameid", "delobj [obj]", "glide [plr] / [speed]", "stutter [on/off]", "platform", "servertime", "ride [plr]", "unride", "cmute [plr]", "uncmute", "hat [plr]", "unhat", "chat [msg]", "rejoin", "serverhop", "fov [num]", "unfov", "fullbright", "unfullbright", "antiafk", "unantiafk", "re", "unload"} -- 178
-local CMDS_GUI_V2 = Instance.new("ScreenGui")
+local CMDS_GUI_V2 = newOwnedScreenGui()
 local CMDSmain = Instance.new("Frame")
 local CMDSframemain = Instance.new("Frame")
 local cmdgui_topframe = Instance.new("Frame")
@@ -914,7 +934,7 @@ run = function(msg)
 end
 
 -- Command bar
-local CommandBar = Instance.new("ScreenGui")
+local CommandBar = newOwnedScreenGui()
 local CMDBAR = Instance.new("Frame")
 local CMDBARText = Instance.new("TextBox")
 CommandBar.Name = "CommandBar"
@@ -1002,7 +1022,7 @@ CMDBARText.Changed:Connect(function()
 end)
 
 -- Chat
-local ChatLogsv2 = Instance.new("ScreenGui")
+local ChatLogsv2 = newOwnedScreenGui()
 local MainChatFrame = Instance.new("Frame")
 local Framess = Instance.new("Frame")
 local CloseChatGUI = Instance.new("TextButton")
@@ -4637,7 +4657,14 @@ do
 			for _, parent in ipairs(huiParents) do
 				if parent then
 					local g = parent:FindFirstChild(guiName)
-					if g then pcall(function() g:Destroy() end) end
+					local owned = false
+					if g then
+						pcall(function()
+							owned = g:GetAttribute("ShatterVastOwned") == true
+								or g:GetAttribute("ModMenuShatterVastOwned") == true
+						end)
+					end
+					if g and owned then pcall(function() g:Destroy() end) end
 				end
 			end
 		end

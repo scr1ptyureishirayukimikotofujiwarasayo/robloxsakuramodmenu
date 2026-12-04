@@ -49,7 +49,14 @@ end
 local REJOIN_LOADSTRING = 'loadstring(game:HttpGet("' .. ModMenu.Config.repoBase .. 'loader.lua"))()'
 local rejoinQueued = false
 
-ModMenu.Features.Teleport.rejoin = function()
+-- Exposed so a stuck queue (executor accepted the callback but teleport then
+-- failed) can be cleared and the user can retry, and so tests can assert the
+-- reset path.
+ModMenu.Features.Teleport.resetRejoinQueue = function()
+	rejoinQueued = false
+end
+
+ModMenu.Features.Teleport.rejoin = function(): (boolean, string)
 	-- Teleports create a fresh DataModel: queue the loader so the menu
 	-- rebuilds itself in the new session (needs executor teleport-queue support).
 	-- util compat resolves queue_on_teleport under several executor names.
@@ -58,17 +65,36 @@ ModMenu.Features.Teleport.rejoin = function()
 	local queue = queueteleport
 		or queue_on_teleport
 		or (ModMenu.Compat and ModMenu.Compat.getSyn and ModMenu.Compat.getSyn("queue_on_teleport"))
-	if queue and not rejoinQueued then
-		pcall(queue, REJOIN_LOADSTRING)
-		rejoinQueued = true
-	elseif not queue then
+	local queued = false
+	if queue then
+		queued = pcall(queue, REJOIN_LOADSTRING)
+		if queued then
+			rejoinQueued = true
+			-- If the teleport is silently rejected (server-side block), do not
+			-- leave the queue flag stuck for the rest of the session.
+			task.delay(10, function()
+				rejoinQueued = false
+			end)
+		end
+	else
 		ModMenu.Notify("Rejoin", "This executor can't auto-run after rejoin. Enable auto-execute or rerun the script.")
 	end
-	pcall(function()
-		if game.JobId ~= "" then
-			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, S.Players.LocalPlayer)
+
+	local ok, err = pcall(function()
+		local job = game.JobId
+		local lp = S.Players.LocalPlayer
+		if type(job) == "string" and job ~= "" then
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, job, lp)
 		else
-			TeleportService:Teleport(game.PlaceId, S.Players.LocalPlayer)
+			TeleportService:Teleport(game.PlaceId, lp)
 		end
 	end)
+	if not ok then
+		-- A failed teleport must not leave the queue flag stuck for the rest of
+		-- this session.
+		rejoinQueued = false
+		ModMenu.Notify("Rejoin", "Rejoin failed: " .. tostring(err))
+		return false, "Rejoin failed: " .. tostring(err)
+	end
+	return true, if queued then "Rejoining (loader queued)" else "Rejoining"
 end

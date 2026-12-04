@@ -1,8 +1,9 @@
 --!strict
 -- Mod Menu (client) - generated from local sources
--- Version: 0.5.0
+-- Version: 0.7.1
 
 -- ===== src\core\compat.lua =====
+do
 --!strict
 -- core/compat.luau
 local function missing(expectedType: string, value: any, fallback: any): any
@@ -85,21 +86,41 @@ firetouchinterest = missing("function", firetouchinterest)
 -- switches its own toggle back off when the executor does not provide it.
 fireclickdetector = missing("function", fireclickdetector)
 
-waxwritefile, waxreadfile = writefile, readfile
+-- File API wrappers. Keep the executor's ORIGINAL functions in one place so
+-- re-executing the menu cannot wrap its own wrapper again (nested pcalls make
+-- every later write slower and collapse two different error shapes). The
+-- originals are cached on the real global table, which survives re-execution.
+local globalEnv = (type(_G) == "table" and rawget(_G, "__ModMenuCompatGlobals")) or nil
+if type(globalEnv) ~= "table" then
+	globalEnv = {}
+	if type(_G) == "table" then
+		pcall(function()
+			rawset(_G, "__ModMenuCompatGlobals", globalEnv)
+		end)
+	end
+end
+if type(writefile) == "function" then
+	globalEnv.rawWritefile = globalEnv.rawWritefile or writefile
+	globalEnv.rawReadfile = globalEnv.rawReadfile or readfile
+end
+waxwritefile = globalEnv.rawWritefile or writefile
+waxreadfile = globalEnv.rawReadfile or readfile
 if type(waxwritefile) == "function" then
+	local rawWrite = waxwritefile
 	writefile = function(file: string, data: string, safe: boolean?)
 		if safe == true then
-			return pcall(waxwritefile, file, data)
+			return pcall(rawWrite, file, data)
 		end
-		waxwritefile(file, data)
+		rawWrite(file, data)
 	end
 end
 if type(waxreadfile) == "function" then
+	local rawRead = waxreadfile
 	readfile = function(file: string, safe: boolean?)
 		if safe == true then
-			return pcall(waxreadfile, file)
+			return pcall(rawRead, file)
 		end
-		return waxreadfile(file)
+		return rawRead(file)
 	end
 end
 isfile = missing("function", isfile, readfile and function(file: string): boolean
@@ -167,6 +188,35 @@ then
 	pcall(ModMenu.Features.Utility.restoreWorkspaceVisibility)
 end
 
+-- Slider/one-shot effects the toggle loop cannot cover, plus transient
+-- resources that would otherwise survive the State swap:
+--   * FOV and Lighting.ClockTime (original snapshots)
+--   * WalkSpeed/JumpPower/HipHeight/Gravity (original snapshots)
+--   * leftover ESP highlights/labels, waypoint markers, follow camera lock
+if typeof(ModMenu.Features) == "table" then
+	local Features = ModMenu.Features
+	if typeof(Features.Visual) == "table" then
+		if typeof(Features.Visual.restoreOriginals) == "function" then
+			pcall(Features.Visual.restoreOriginals)
+		end
+		if typeof(Features.Visual.cleanupESP) == "function" then
+			pcall(Features.Visual.cleanupESP)
+		end
+	end
+	if typeof(Features.Movement) == "table" and typeof(Features.Movement.restoreOriginals) == "function" then
+		pcall(Features.Movement.restoreOriginals)
+	end
+	if typeof(Features.Waypoints) == "table" and typeof(Features.Waypoints.cleanup) == "function" then
+		pcall(Features.Waypoints.cleanup)
+	end
+	if typeof(Features.PlayerUtil) == "table" and typeof(Features.PlayerUtil.cleanup) == "function" then
+		pcall(Features.PlayerUtil.cleanup)
+	end
+	if typeof(Features.QoL) == "table" and typeof(Features.QoL.cleanup) == "function" then
+		pcall(Features.QoL.cleanup)
+	end
+end
+
 if typeof(ModMenu.State) == "table" and typeof(ModMenu.State.connections) == "table" then
 	for _, bucket in ModMenu.State.connections do
 		for _, conn in bucket do
@@ -186,8 +236,10 @@ ModMenu.Compat = {
 		return safeGet(syn, name)
 	end,
 }
+end
 
 -- ===== src\core\services.lua =====
+do
 --!strict
 -- core/services.luau
 -- Resolve each service through cloneref when the executor provides it (defuses
@@ -225,9 +277,17 @@ local cachedServices = {
 ModMenu = ModMenu or {}
 ModMenu.Services = cachedServices
 ModMenu.LocalPlayer = cachedServices.Players.LocalPlayer
+-- The camera instance can be replaced by the game (respawn, scripted camera
+-- swaps). Always read Workspace.CurrentCamera at call sites; this snapshot is
+-- retained only for backwards compatibility and refreshed by getCamera().
+ModMenu.getCamera = function(): Camera?
+	return cachedServices.Workspace.CurrentCamera
+end
 ModMenu.Camera = cachedServices.Workspace.CurrentCamera
+end
 
 -- ===== src\core\notify.lua =====
+do
 --!strict
 -- core/notify.luau
 -- In-game toasts: slide in from the top-right, stack newest-on-top,
@@ -449,10 +509,15 @@ ModMenu.Notify = function(title: string, text: string, duration: number?)
 		fallback(title, text, d)
 	end
 end
+end
 
 -- ===== src\core\state.lua =====
+do
 --!strict
 -- core/state.luau
+ModMenu = ModMenu or {}
+ModMenu.Version = "0.7.1"
+
 ModMenu.State = {
 	settings = {
 		openKey = Enum.KeyCode.RightShift,
@@ -466,15 +531,42 @@ ModMenu.State = {
 		rememberToggles = false,
 	},
 	toggles = {} :: { [string]: boolean },
+	-- Toggles read from the config file. When rememberToggles is off they are
+	-- NOT copied into `toggles` (features start off), but they are kept here so
+	-- a later save merges them back instead of destroying the user's choices.
+	-- `dirtyToggles` records ids the user changed this session; those win.
+	savedToggles = {} :: { [string]: boolean },
+	dirtyToggles = {} :: { [string]: boolean },
 	numbers = {} :: { [string]: number },
 	strings = {} :: { [string]: string },
+	-- Persistent keybinds: key name ("F") -> command line ("fly"). Owned here so
+	-- Config can persist it and Wipe can clear it; Keybinds reads it live.
+	keybinds = {} :: { [string]: string },
+	-- Palette history, newest first. Persisted with the config.
+	commandHistory = {} :: { string },
 	-- Slider ids the user has actually dragged. Only these are re-applied after
 	-- a respawn (or on load), so untouched defaults never fire on their own.
 	touched = {} :: { [string]: boolean },
 	connections = {} :: { [string]: { RBXScriptConnection } },
+	-- Waypoints are scoped per PlaceId so hopping never mixes two maps.
+	-- `waypoints` is kept as a live alias for the current place for older code
+	-- paths and for backwards-compatible config files.
+	waypointsByPlace = {} :: { [string]: { { name: string, position: Vector3 } } },
 	waypoints = {} :: { { name: string, position: Vector3 } },
 	savedPosition = nil :: Vector3?,
 	savedPositionName = nil :: string?,
+	-- Original values captured the first time a menu feature changes them, so
+	-- re-execution can restore the game's real FOV/gravity/clock instead of
+	-- leaving the previous run's numbers in place.
+	originalFOV = nil :: number?,
+	originalGravity = nil :: number?,
+	-- Per-player ESP resources (Highlight + BillboardGui) keyed by Player.
+	espObjects = {} :: { [Player]: any },
+	-- Marker parts/BillboardGuis created by the waypoint marker toggle.
+	waypointMarkerFolder = nil :: Instance?,
+	-- Player utilities: camera target / follow subject (cleared by cleanup).
+	viewTarget = nil :: Player?,
+	followTarget = nil :: Player?,
 	hiddenParts = {},
 	workspaceVisibilityOriginal = {},
 	lockedPartsOriginal = {},
@@ -484,6 +576,31 @@ ModMenu.State = {
 	originalUseJumpPower = nil :: boolean?,
 	originalHipHeight = nil :: number?,
 }
+
+-- One canonical setter for the menu open key. State.settings.openKey drives
+-- the listener; State.strings["settings.openKey"] drives the Settings dropdown
+-- and config persistence. Both must change together or a command and the
+-- widget drift apart after a reload.
+function ModMenu.State.setOpenKey(name: any): any?
+	local key = name
+	if type(name) == "string" then
+		local ok, item = pcall(function()
+			return Enum.KeyCode[name]
+		end)
+		key = if ok then item else nil
+	end
+	if typeof(key) ~= "EnumItem" then
+		return nil
+	end
+	ModMenu.State.settings.openKey = key
+	ModMenu.State.strings["settings.openKey"] = key.Name
+	return key
+end
+
+function ModMenu.State.getOpenKeyName(): string
+	local key = ModMenu.State.settings.openKey
+	return if typeof(key) == "EnumItem" then key.Name else tostring(key)
+end
 
 ModMenu.State.setToggle = function(id: string, value: boolean, apply: ((boolean) -> ())?)
 	ModMenu.State.toggles[id] = value
@@ -508,10 +625,863 @@ ModMenu.State.clearConnections = function(id: string)
 		table.clear(cons)
 	end
 end
+end
+
+-- ===== src\core\actions.lua =====
+do
+--!strict
+-- core/actions.luau
+-- Shared state hub for every toggle / number / string control.
+--
+-- Widgets and programmatic callers (commands, keybinds, the palette) all go
+-- through Actions instead of writing State and poking widgets themselves:
+--
+--   * State.toggles/numbers/strings stay the single source of truth (config
+--     persistence and the older UI registries keep working unchanged).
+--   * Every widget registers a sync callback once; Actions.set* fans the new
+--     value out to every registered widget for that id, so duplicate controls
+--     (Home + Visual "Fullbright") never drift apart.
+--   * Every feature callback is registered once per id. Constructing a widget
+--     still does NOT run the feature - only an explicit set (or applySaved)
+--     does - which is what keeps menu load from firing every default.
+--
+-- The public registries are mirrored onto ModMenu.UI so compat.luau (re-run
+-- teardown) and any older call site that still reads UI.toggleApply /
+-- UI.toggleSync / UI.numberApply see exactly the same lists.
+
+ModMenu = ModMenu or {}
+ModMenu.Actions = {}
+
+local Actions = ModMenu.Actions
+local State = ModMenu.State
+
+-- One entry per control id. `apply` and `sync` are the same tables exposed
+-- through ModMenu.UI, so adding a callback here is visible to legacy code.
+Actions.registry = {}
+Actions.toggleApply = {}
+Actions.toggleSync = {}
+Actions.numberApply = {}
+Actions.numberSync = {}
+Actions.stringApply = {}
+Actions.stringSync = {}
+
+ModMenu.UI = ModMenu.UI or {}
+ModMenu.UI.toggleApply = Actions.toggleApply
+ModMenu.UI.toggleSync = Actions.toggleSync
+ModMenu.UI.numberApply = Actions.numberApply
+
+local function isPreference(id: string): boolean
+	return string.sub(id, 1, 9) == "settings."
+end
+Actions.isPreference = isPreference
+
+local function addUnique(list: { any }, fn: any): boolean
+	for _, existing in list do
+		if existing == fn then
+			return false
+		end
+	end
+	table.insert(list, fn)
+	return true
+end
+
+local function warnKind(id: string, have: string, want: string)
+	warn(string.format("[ModMenu] control %q is a %s, but Actions was asked for a %s", id, have, want))
+end
+
+-- Get or create the registry entry for an id. Re-registering the same id with
+-- a different kind is a programming error; keep the first entry and warn.
+local function ensure(id: string, kind: string)
+	local entry = Actions.registry[id]
+	if entry then
+		if entry.kind ~= kind then
+			warnKind(id, entry.kind, kind)
+		end
+		return entry
+	end
+	entry = {
+		id = id,
+		kind = kind,
+		apply = {},
+		sync = {},
+		min = nil,
+		max = nil,
+		choices = nil,
+		initial = nil,
+	}
+	Actions.registry[id] = entry
+	if kind == "toggle" then
+		Actions.toggleApply[id] = entry.apply
+		Actions.toggleSync[id] = entry.sync
+	elseif kind == "number" then
+		Actions.numberApply[id] = entry.apply
+		Actions.numberSync[id] = entry.sync
+	elseif kind == "string" then
+		Actions.stringApply[id] = entry.apply
+		Actions.stringSync[id] = entry.sync
+	end
+	return entry
+end
+
+local function clampNumber(entry: any, value: number): number
+	local min = entry.min
+	local max = entry.max
+	if type(min) == "number" and type(max) == "number" then
+		return math.clamp(value, min, max)
+	end
+	return value
+end
+
+local function isFiniteNumber(value: any): boolean
+	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+local function persist()
+	if ModMenu.Config and type(ModMenu.Config.save) == "function" then
+		pcall(ModMenu.Config.save)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Toggles
+-- ---------------------------------------------------------------------------
+
+-- Returns the value the widget should render. Saved config wins over the
+-- caller's default, matching the old component behaviour.
+function Actions.registerToggle(id: string, apply: ((boolean) -> ())?, initial: boolean?): boolean
+	local entry = ensure(id, "toggle")
+	if apply then
+		addUnique(entry.apply, apply)
+	end
+	local saved = State.toggles[id]
+	local value = if saved ~= nil then saved == true else initial == true
+	entry.value = value
+	State.toggles[id] = value
+	return value
+end
+
+function Actions.addToggleSync(id: string, sync: (boolean) -> ())
+	addUnique(ensure(id, "toggle").sync, sync)
+end
+
+function Actions.getToggle(id: string): boolean
+	if State.toggles[id] ~= nil then
+		return State.toggles[id] == true
+	end
+	local entry = Actions.registry[id]
+	return entry ~= nil and entry.value == true
+end
+
+function Actions.setToggle(id: string, value: boolean, opts: any?)
+	local entry = ensure(id, "toggle")
+	local v = value == true
+	local options = opts or {}
+	entry.value = v
+	State.toggles[id] = v
+	-- A change made in this session overrides the value remembered in config,
+	-- even when rememberToggles is off (see core/state + core/config save).
+	if State.dirtyToggles then
+		State.dirtyToggles[id] = true
+	end
+	if options.sync ~= false then
+		for _, sync in entry.sync do
+			pcall(sync, v)
+		end
+	end
+	if options.apply ~= false then
+		for _, apply in entry.apply do
+			pcall(apply, v)
+		end
+	end
+	if options.save ~= false then
+		persist()
+	end
+	return v
+end
+
+function Actions.toggle(id: string, opts: any?): boolean
+	return Actions.setToggle(id, not Actions.getToggle(id), opts)
+end
+
+-- ---------------------------------------------------------------------------
+-- Numbers
+-- ---------------------------------------------------------------------------
+
+function Actions.registerNumber(
+	id: string,
+	apply: ((number) -> ())?,
+	min: number,
+	max: number,
+	initial: number?
+): number
+	local entry = ensure(id, "number")
+	entry.min = min
+	entry.max = max
+	entry.initial = clampNumber(entry, initial or min)
+	if apply then
+		addUnique(entry.apply, apply)
+	end
+	local saved = State.numbers[id]
+	local value = if isFiniteNumber(saved) then saved else (initial or min)
+	value = clampNumber(entry, value)
+	State.numbers[id] = value
+	return value
+end
+
+function Actions.addNumberSync(id: string, sync: (number) -> ())
+	addUnique(ensure(id, "number").sync, sync)
+end
+
+function Actions.getNumber(id: string): number?
+	return State.numbers[id]
+end
+
+-- setNumber returns (ok, valueOrError) so commands can report bad input.
+function Actions.setNumber(id: string, value: number, opts: any?): (boolean, number)
+	if not isFiniteNumber(value) then
+		return false, 0
+	end
+	local entry = ensure(id, "number")
+	local v = clampNumber(entry, value)
+	local options = opts or {}
+	State.numbers[id] = v
+	if options.touched ~= false then
+		State.touched[id] = true
+	end
+	if options.sync ~= false then
+		for _, sync in entry.sync do
+			pcall(sync, v)
+		end
+	end
+	if options.apply ~= false then
+		for _, apply in entry.apply do
+			pcall(apply, v)
+		end
+	end
+	if options.save ~= false then
+		persist()
+	end
+	return true, v
+end
+
+function Actions.getNumberLimits(id: string): (number?, number?)
+	local entry = Actions.registry[id]
+	if entry and entry.kind == "number" then
+		return entry.min, entry.max
+	end
+	return nil, nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Strings (dropdowns)
+-- ---------------------------------------------------------------------------
+
+function Actions.registerString(
+	id: string,
+	apply: ((string) -> ())?,
+	choices: { string }?,
+	initial: string?
+): string
+	local entry = ensure(id, "string")
+	entry.choices = choices
+	if apply then
+		addUnique(entry.apply, apply)
+	end
+	local saved = State.strings[id]
+	local value = saved
+	if type(value) ~= "string" or value == "" then
+		value = initial or (choices and choices[1]) or ""
+	end
+	if choices and #choices > 0 then
+		local allowed = false
+		for _, choice in choices do
+			if choice == value then
+				allowed = true
+				break
+			end
+		end
+		if not allowed then
+			value = initial or choices[1]
+		end
+	end
+	State.strings[id] = value
+	entry.initial = initial or (choices and choices[1]) or ""
+	return value
+end
+
+function Actions.addStringSync(id: string, sync: (string) -> ())
+	addUnique(ensure(id, "string").sync, sync)
+end
+
+function Actions.getString(id: string): string?
+	return State.strings[id]
+end
+
+-- Dropdown option lists change at runtime (players join/leave). Keep the
+-- validation list in sync or a freshly added player would be rejected.
+function Actions.updateChoices(id: string, choices: { string })
+	ensure(id, "string").choices = choices
+end
+
+function Actions.setString(id: string, value: string, opts: any?): (boolean, string)
+	if type(value) ~= "string" then
+		return false, "value must be a string"
+	end
+	local entry = ensure(id, "string")
+	if entry.choices and #entry.choices > 0 then
+		local allowed = false
+		for _, choice in entry.choices do
+			if choice == value then
+				allowed = true
+				break
+			end
+		end
+		if not allowed then
+			return false, "invalid choice: " .. value
+		end
+	end
+	local options = opts or {}
+	State.strings[id] = value
+	if options.sync ~= false then
+		for _, sync in entry.sync do
+			pcall(sync, value)
+		end
+	end
+	if options.apply ~= false then
+		for _, apply in entry.apply do
+			pcall(apply, value)
+		end
+	end
+	if options.save ~= false then
+		persist()
+	end
+	return true, value
+end
+
+-- Clear a toggle after a failed async load: state + every widget go off without
+-- re-running the feature's off-handler (the load already cleaned up its own
+-- effects and calling toggle(false) would recurse into close()).
+function Actions.clearToggle(id: string)
+	Actions.setToggle(id, false, { apply = false, save = false, sync = true })
+end
+
+-- ---------------------------------------------------------------------------
+-- Bulk helpers (Settings reset, panic, config wipe)
+-- ---------------------------------------------------------------------------
+
+-- Turn every active feature toggle off, running its off-handler. Preference
+-- ids ("settings.*") are left alone; they describe the menu, not cheats.
+function Actions.resetToggles(opts: any?): number
+	local options = opts or {}
+	local count = 0
+	local seen: { [string]: boolean } = {}
+	for id, entry in Actions.registry do
+		if entry.kind == "toggle" and not isPreference(id) then
+			seen[id] = true
+			if State.toggles[id] == true then
+				Actions.setToggle(id, false, { save = false, sync = true, apply = true })
+				count += 1
+			end
+		end
+	end
+	-- Toggles saved in config but never registered this run (e.g. a feature
+	-- removed in a newer build) still need to stop and be cleared.
+	for id, value in State.toggles do
+		if not seen[id] and not isPreference(id) and value == true then
+			State.toggles[id] = false
+			local callbacks = Actions.toggleApply[id]
+			if callbacks then
+				for _, apply in callbacks do
+					pcall(apply, false)
+				end
+			end
+			count += 1
+		end
+	end
+	if options.save ~= false then
+		persist()
+	end
+	return count
+end
+
+-- Restore every physical effect that is not owned by a toggle-off handler.
+-- Shared by Wipe, Panic and the Settings "Wipe Saved Config" button so all
+-- three leave movement/gravity/FOV/lighting/workspace/camera exactly as the
+-- game had them. Each feature clears its own snapshots and touched flags, so
+-- nothing was left behind to re-apply on the next respawn.
+function Actions.restoreEffects()
+	local Features = ModMenu.Features
+	if type(Features) ~= "table" then
+		return
+	end
+	-- Stop follow/view first: the follow loop would otherwise repoint the
+	-- camera at its target on the next Heartbeat after the restore.
+	local playerUtil = Features.PlayerUtil
+	if type(playerUtil) == "table" and type(playerUtil.cleanup) == "function" then
+		pcall(playerUtil.cleanup)
+	end
+	local utility = Features.Utility
+	if type(utility) == "table" and type(utility.restoreWorkspaceVisibility) == "function" then
+		pcall(utility.restoreWorkspaceVisibility)
+	end
+	if type(utility) == "table" and type(utility.lockWorkspace) == "function" then
+		pcall(utility.lockWorkspace, false)
+	end
+	local movement = Features.Movement
+	if type(movement) == "table" and type(movement.resetMovement) == "function" then
+		pcall(movement.resetMovement)
+	end
+	local visual = Features.Visual
+	if type(visual) == "table" then
+		if type(visual.restoreOriginals) == "function" then
+			pcall(visual.restoreOriginals)
+		end
+		if type(visual.cleanupESP) == "function" then
+			pcall(visual.cleanupESP)
+		end
+	end
+end
+
+-- Push the current state back into every widget without calling features.
+-- Used after Config.wipe()/reset() reseeds State.
+function Actions.syncAll()
+	for id, entry in Actions.registry do
+		if entry.kind == "toggle" then
+			local v = State.toggles[id] == true
+			State.toggles[id] = v
+			for _, sync in entry.sync do
+				pcall(sync, v)
+			end
+		elseif entry.kind == "number" then
+			local v = State.numbers[id]
+			if not isFiniteNumber(v) then
+				v = entry.initial
+			end
+			if isFiniteNumber(v) then
+				State.numbers[id] = v
+				for _, sync in entry.sync do
+					pcall(sync, v)
+				end
+			end
+		elseif entry.kind == "string" then
+			local v = State.strings[id]
+			if type(v) ~= "string" then
+				v = entry.initial
+			end
+			if type(v) == "string" and v ~= "" then
+				State.strings[id] = v
+				for _, sync in entry.sync do
+					pcall(sync, v)
+				end
+			end
+		end
+	end
+end
+
+-- Re-apply feature toggles the user opted to remember. Runs exactly once from
+-- init.luau after every widget exists (never at widget construction).
+function Actions.applySaved()
+	if not State.settings.rememberToggles then
+		return
+	end
+	for id, entry in Actions.registry do
+		if entry.kind == "toggle" and not isPreference(id) and State.toggles[id] == true then
+			for _, apply in entry.apply do
+				pcall(apply, true)
+			end
+		end
+	end
+end
+
+-- Re-apply number callbacks for sliders the user actually touched.
+function Actions.applySavedNumbers()
+	for id, entry in Actions.registry do
+		if entry.kind == "number" and State.touched[id] and isFiniteNumber(State.numbers[id]) then
+			for _, apply in entry.apply do
+				pcall(apply, State.numbers[id])
+			end
+		end
+	end
+end
+end
+
+-- ===== src\core\waypoints.lua =====
+do
+--!strict
+-- core/waypoints.luau
+-- Pure helpers for named, per-PlaceId waypoints. Kept free of Roblox globals so
+-- the list logic (add/find/delete/clear, naming and caps) can be unit tested.
+
+ModMenu = ModMenu or {}
+ModMenu.Waypoints = {}
+
+local Waypoints = ModMenu.Waypoints
+
+Waypoints.MAX = 200
+Waypoints.MAX_NAME = 64
+
+local function trim(value: string): string
+	return (string.gsub(string.gsub(value, "^%s+", ""), "%s+$", ""))
+end
+Waypoints.trim = trim
+
+-- Strip control characters/newlines and clamp the length. Waypoint names are
+-- persisted in JSON, so malformed input must not create broken keys.
+function Waypoints.cleanName(name: any, fallbackIndex: number?): string
+	if type(name) ~= "string" then
+		return "WP " .. tostring(fallbackIndex or 1)
+	end
+	local cleaned = trim((string.gsub(name, "[%z\1-\31\127]", " ")))
+	cleaned = (string.gsub(cleaned, "%s+", " "))
+	if cleaned == "" then
+		return "WP " .. tostring(fallbackIndex or 1)
+	end
+	if #cleaned > Waypoints.MAX_NAME then
+		cleaned = string.sub(cleaned, 1, Waypoints.MAX_NAME)
+	end
+	return cleaned
+end
+
+local function lower(value: string): string
+	return string.lower(value)
+end
+
+-- Case-insensitive name lookup; also accepts a 1-based numeric string.
+function Waypoints.indexOf(list: { any }, query: any): number?
+	if type(query) == "number" then
+		local index = math.floor(query)
+		if index >= 1 and index <= #list then
+			return index
+		end
+		return nil
+	end
+	if type(query) ~= "string" then
+		return nil
+	end
+	local wanted = lower(trim(query))
+	if wanted == "" then
+		return nil
+	end
+	local numeric = tonumber(wanted)
+	if numeric and numeric == math.floor(numeric) and numeric >= 1 and numeric <= #list then
+		return math.floor(numeric)
+	end
+	for index, waypoint in list do
+		if type(waypoint) == "table" and type(waypoint.name) == "string" and lower(waypoint.name) == wanted then
+			return index
+		end
+	end
+	return nil
+end
+
+-- Make a name unique inside the list (case-insensitive), appending " (2)" etc.
+function Waypoints.uniqueName(list: { any }, base: string): string
+	local candidate = base
+	local suffix = 2
+	local function taken(value: string): boolean
+		for _, waypoint in list do
+			if type(waypoint) == "table" and type(waypoint.name) == "string" and lower(waypoint.name) == lower(value) then
+				return true
+			end
+		end
+		return false
+	end
+	while taken(candidate) do
+		local marker = " (" .. tostring(suffix) .. ")"
+		local room = math.max(1, Waypoints.MAX_NAME - #marker)
+		candidate = string.sub(base, 1, room) .. marker
+		suffix += 1
+	end
+	return candidate
+end
+
+-- Add or update a waypoint. Saving an existing name updates its position, so
+-- "savewp base" twice replaces the old base instead of creating duplicates.
+-- Returns (ok, message, waypoint?).
+function Waypoints.add(list: { any }, name: any, position: any, max: number?): (boolean, string, any?)
+	local limit = max or Waypoints.MAX
+	local cleaned = Waypoints.cleanName(name, #list + 1)
+	local existingIndex = Waypoints.indexOf(list, cleaned)
+	if existingIndex then
+		local waypoint = list[existingIndex]
+		waypoint.name = cleaned
+		waypoint.position = position
+		return true, "updated", waypoint
+	end
+	if #list >= limit then
+		return false, string.format("waypoint limit reached (max %d)", limit), nil
+	end
+	local waypoint = { name = cleaned, position = position }
+	table.insert(list, waypoint)
+	return true, "saved", waypoint
+end
+
+-- Remove by name or 1-based index. Returns (ok, message).
+function Waypoints.remove(list: { any }, query: any): (boolean, string)
+	local index = Waypoints.indexOf(list, query)
+	if not index then
+		return false, "Waypoint not found: " .. tostring(query)
+	end
+	local waypoint = list[index]
+	local name = if type(waypoint) == "table" and type(waypoint.name) == "string" then waypoint.name else tostring(query)
+	table.remove(list, index)
+	return true, "Deleted waypoint " .. name
+end
+
+function Waypoints.clear(list: { any }): number
+	local count = #list
+	table.clear(list)
+	return count
+end
+
+-- Deep copy so Config apply/save never share mutable nested tables.
+function Waypoints.copyList(list: { any }): { any }
+	local copy = {}
+	for _, waypoint in list do
+		if type(waypoint) == "table" and waypoint.position then
+			table.insert(copy, { name = waypoint.name, position = waypoint.position })
+		end
+	end
+	return copy
+end
+
+-- Human-readable list for commands/UI transcripts.
+function Waypoints.format(list: { any }, placeKey: string?): string
+	if #list == 0 then
+		return "No waypoints for this place. Use: savewp <name>"
+	end
+	local lines: { string } = {
+		string.format("%d waypoint(s)%s:", #list, if placeKey and placeKey ~= "" then " (place " .. placeKey .. ")" else ""),
+	}
+	for index, waypoint in list do
+		local p = waypoint.position
+		table.insert(
+			lines,
+			string.format("  %d. %s (%.0f, %.0f, %.0f)", index, waypoint.name, p.X, p.Y, p.Z)
+		)
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Pick the name list used by the Player tab's waypoint dropdown.
+function Waypoints.names(list: { any }): { string }
+	local names: { string } = {}
+	for _, waypoint in list do
+		if type(waypoint) == "table" and type(waypoint.name) == "string" then
+			table.insert(names, waypoint.name)
+		end
+	end
+	return names
+end
+end
+
+-- ===== src\core\players.lua =====
+do
+--!strict
+-- core/players.luau
+-- Pure player-name resolution and formatting helpers.
+--
+-- Commands accept a partial name but must never silently pick one of two
+-- equally-good matches: ambiguity is reported with the candidate names so the
+-- user can type one more character. Exact Name and DisplayName matches always
+-- win over prefix matches.
+
+ModMenu = ModMenu or {}
+ModMenu.Players = {}
+
+local PlayersUtil = ModMenu.Players
+
+PlayersUtil.MAX_QUERY = 64
+PlayersUtil.MAX_LIST = 200
+
+local function lower(value: string): string
+	return string.lower(value)
+end
+
+local function trim(value: string): string
+	return (string.gsub(string.gsub(value, "^%s+", ""), "%s+$", ""))
+end
+PlayersUtil.trim = trim
+
+local function playerNames(matches: { any }, limit: number?): string
+	local names: { string } = {}
+	for index, player in matches do
+		if limit and index > limit then
+			table.insert(names, "...")
+			break
+		end
+		table.insert(names, tostring(player.Name or "?"))
+	end
+	return table.concat(names, ", ")
+end
+
+-- Resolve `query` against `players`. Returns (player?, error?).
+--   1. "me"/"self" -> localPlayer (when provided)
+--   2. exact Name (case-insensitive)
+--   3. exact DisplayName
+--   4. unique prefix of Name/DisplayName
+--   5. unique substring of Name/DisplayName
+-- Anything with more than one candidate at the winning stage is ambiguous.
+function PlayersUtil.resolve(query: any, players: { any }, localPlayer: any?): (any?, string?)
+	if type(query) ~= "string" then
+		return nil, "Player name is required"
+	end
+	local wanted = lower(trim(query))
+	if wanted == "" then
+		return nil, "Player name is required"
+	end
+	if #wanted > PlayersUtil.MAX_QUERY then
+		return nil, "Player name is too long"
+	end
+	if wanted == "me" or wanted == "self" then
+		if localPlayer then
+			return localPlayer, nil
+		end
+		return nil, "No local player"
+	end
+
+	local list: { any } = {}
+	for index, player in players do
+		if index > PlayersUtil.MAX_LIST then
+			break
+		end
+		table.insert(list, player)
+	end
+
+	local exact: { any } = {}
+	local prefix: { any } = {}
+	local partial: { any } = {}
+
+	local function addUnique(bucket: { any }, player: any)
+		for _, existing in bucket do
+			if existing == player then
+				return
+			end
+		end
+		table.insert(bucket, player)
+	end
+
+	for _, player in list do
+		local name = lower(tostring(player.Name or ""))
+		local display = player.DisplayName and lower(tostring(player.DisplayName)) or name
+		if name == wanted or display == wanted then
+			addUnique(exact, player)
+		elseif string.sub(name, 1, #wanted) == wanted or string.sub(display, 1, #wanted) == wanted then
+			addUnique(prefix, player)
+		elseif string.find(name, wanted, 1, true) or string.find(display, wanted, 1, true) then
+			addUnique(partial, player)
+		end
+	end
+
+	local function settle(bucket: { any }): (any?, string?)
+		if #bucket == 1 then
+			return bucket[1], nil
+		end
+		if #bucket > 1 then
+			return nil, string.format("Ambiguous player name %q: %s (type more characters)", trim(query), playerNames(bucket, 6))
+		end
+		return nil, nil
+	end
+
+	local found, exactError = settle(exact)
+	if found or exactError then
+		return found, exactError
+	end
+	found, exactError = settle(prefix)
+	if found or exactError then
+		return found, exactError
+	end
+	found, exactError = settle(partial)
+	if found or exactError then
+		return found, exactError
+	end
+	return nil, string.format("Player not found: %s", trim(query))
+end
+
+function PlayersUtil.names(players: { any }, exclude: any?): { string }
+	local names: { string } = {}
+	for _, player in players do
+		if player ~= exclude and type(player.Name) == "string" then
+			table.insert(names, player.Name)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+-- True when both players are on the same non-nil Team. A missing Team is
+-- treated as "not the same team" so ESP never hides unteamed players.
+function PlayersUtil.sameTeam(a: any, b: any): boolean
+	if not a or not b then
+		return false
+	end
+	local ok, same = pcall(function()
+		local teamA = a.Team
+		local teamB = b.Team
+		return teamA ~= nil and teamB ~= nil and teamA == teamB
+	end)
+	return ok and same == true
+end
+
+function PlayersUtil.formatInfo(player: any, extra: string?): string
+	if not player then
+		return "Player not found"
+	end
+	local parts: { string } = {
+		string.format(
+			"%s | Display: %s | UserId: %d | Age: %d",
+			tostring(player.Name or "?"),
+			tostring(player.DisplayName or player.Name or "?"),
+			tonumber(player.UserId) or 0,
+			tonumber(player.AccountAge) or 0
+		),
+	}
+	local ok, teamName = pcall(function()
+		local team = player.Team
+		return if team then tostring(team.Name) else nil
+	end)
+	if ok and teamName then
+		table.insert(parts, "Team: " .. teamName)
+	end
+	if extra and extra ~= "" then
+		table.insert(parts, extra)
+	end
+	return table.concat(parts, " | ")
+end
+
+-- Distance label helper shared by the player list and ESP labels.
+function PlayersUtil.distanceBetween(fromPosition: any, toPosition: any): number?
+	if not fromPosition or not toPosition then
+		return nil
+	end
+	local ok, distance = pcall(function()
+		return (toPosition - fromPosition).Magnitude
+	end)
+	if ok and type(distance) == "number" and distance == distance then
+		return distance
+	end
+	return nil
+end
+end
 
 -- ===== src\core\config.lua =====
+do
 --!strict
 -- core/config.luau
+-- Versioned, validated, backward-compatible settings persistence.
+--
+-- Schema 3 scopes waypoints per PlaceId (`waypointsByPlace`) and keeps a
+-- `waypoints` mirror for the current place so older builds and hand-edited
+-- schema-1/2 files still load. It validates everything it reads: non-finite
+-- numbers, wrong types, oversized maps/strings and unknown shapes are dropped
+-- instead of being applied. Older files load unchanged; files newer than this
+-- build load the fields they share and record a warning instead of wiping the
+-- file.
+--
+-- save() now returns (ok, error) and reports write failures both through warn
+-- and a rate-limited notification, so a full disk / read-only executor is
+-- visible instead of silently losing settings.
+
 local S = ModMenu.Services
 local HttpService = S.HttpService
 
@@ -521,6 +1491,46 @@ local CONFIG_PATH = "ModMenuConfig.json"
 -- dex/reviz/shattervast payloads, background image). Change it here when the
 -- repository moves instead of editing each feature file.
 local REPO_BASE = "https://raw.githubusercontent.com/scr1ptyureishirayukimikotofujiwarasayo/robloxsakuramodmenu/main/"
+
+local SCHEMA = 3
+local MENU_VERSION = ModMenu.Version or "0.7.1"
+
+local MAX_TOGGLES = 256
+local MAX_NUMBERS = 256
+local MAX_STRINGS = 256
+local MAX_WAYPOINTS = 200
+local MAX_PLACES = 64
+local MAX_WAYPOINT_NAME = 64
+local MAX_KEYBINDS = 64
+local MAX_HISTORY = 50
+local MAX_ID_LENGTH = 128
+local MAX_STRING_LENGTH = 1024
+local MAX_COMMAND_LENGTH = 200
+local MAX_NUMBER = 1e9
+
+-- Sane ranges for ids the UI renders as sliders. Values outside these are
+-- clamped on load (a corrupt/hand-edited file must not set gravity to 1e300).
+-- Unknown numeric ids are still accepted when finite and within MAX_NUMBER.
+local NUMBER_LIMITS: { [string]: { number } } = {
+	["player.walkspeed"] = { 0, 200 },
+	["player.jumppower"] = { 0, 200 },
+	["player.gravity"] = { 0, 300 },
+	["movement.flySpeed"] = { 10, 250 },
+	["character.hipHeight"] = { 0, 10 },
+	["visual.fov"] = { 40, 120 },
+	["visual.clock"] = { 0, 24 },
+	["protection.flingThreshold"] = { 50, 5000 },
+	["protection.tpMaxStuds"] = { 5, 500 },
+	["protection.guardAfk"] = { 5, 300 },
+	["protection.guardRadius"] = { 5, 200 },
+	["protection.guardEscape"] = { 25, 1000 },
+	["utility.workspaceVisibility"] = { 0, 1 },
+	["interaction.interval"] = { 0.05, 10 },
+	["settings.bgBrightness"] = { 0, 255 },
+	["visual.espMaxDistance"] = { 0, 5000 },
+	["visual.espFillTransparency"] = { 0, 1 },
+	["qol.antiIdleInterval"] = { 5, 300 },
+}
 
 local function safeRead(path: string): string?
 	if isfile and isfile(path) then
@@ -532,164 +1542,1626 @@ local function safeRead(path: string): string?
 	return nil
 end
 
-local function safeWrite(path: string, data: string)
-	if writefile then
-		pcall(writefile, path, data, true)
+-- Returns (ok, error). Tries the executor's safe/sandboxed write signature
+-- first (compat.luau wraps it), then plain writefile.
+local function safeWrite(path: string, data: string): (boolean, string?)
+	if type(writefile) ~= "function" then
+		return false, "writefile is not available in this executor"
+	end
+	-- compat.luau wraps writefile(path, data, true) to RETURN pcall's result
+	-- instead of throwing, so an outer pcall only tells us the wrapper ran.
+	-- A second return of `false` means the actual write failed.
+	local ok, result = pcall(writefile, path, data, true)
+	if ok and result ~= false then
+		return true, nil
+	end
+	local okPlain, plainError = pcall(writefile, path, data)
+	if okPlain then
+		return true, nil
+	end
+	return false, tostring(plainError or result or "unknown write error")
+end
+
+local function isFiniteNumber(value: any): boolean
+	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+local function clamp(value: number, min: number, max: number): number
+	return math.clamp(value, min, max)
+end
+
+local function validId(key: any): boolean
+	return type(key) == "string" and #key > 0 and #key <= MAX_ID_LENGTH
+end
+
+local function normalizeNumber(id: string, value: any): number?
+	if not isFiniteNumber(value) then
+		return nil
+	end
+	local limits = NUMBER_LIMITS[id]
+	if limits then
+		return clamp(value, limits[1], limits[2])
+	end
+	if value > MAX_NUMBER or value < -MAX_NUMBER then
+		return clamp(value, -MAX_NUMBER, MAX_NUMBER)
+	end
+	return value
+end
+
+local function normalizeColor(value: any): Color3?
+	if type(value) ~= "table" then
+		return nil
+	end
+	local r, g, b = value.r, value.g, value.b
+	if not (isFiniteNumber(r) and isFiniteNumber(g) and isFiniteNumber(b)) then
+		return nil
+	end
+	if r < 0 or r > 1 or g < 0 or g > 1 or b < 0 or b > 1 then
+		return nil
+	end
+	return Color3.new(r, g, b)
+end
+
+local function normalizeKeyName(value: any): string?
+	if type(value) ~= "string" or value == "" or #value > 32 then
+		return nil
+	end
+	if Enum and Enum.KeyCode then
+		local ok, item = pcall(function()
+			return Enum.KeyCode[value]
+		end)
+		if ok and item then
+			return item.Name
+		end
+	end
+	return nil
+end
+
+local function normalizeVector(value: any): Vector3?
+	if type(value) ~= "table" then
+		return nil
+	end
+	local x, y, z = value.x, value.y, value.z
+	if not (isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z)) then
+		return nil
+	end
+	if math.abs(x) > MAX_NUMBER or math.abs(y) > MAX_NUMBER or math.abs(z) > MAX_NUMBER then
+		return nil
+	end
+	return Vector3.new(x, y, z)
+end
+
+-- PlaceId keys are stored as decimal strings so JSON round-trips stay stable.
+local function validPlaceKey(key: any): boolean
+	if type(key) ~= "string" or #key == 0 or #key > 24 then
+		return false
+	end
+	return string.match(key, "^%d+$") ~= nil
+end
+
+local function currentPlaceKey(): string
+	local ok, key = pcall(function()
+		return tostring(game.PlaceId)
+	end)
+	if ok and type(key) == "string" and key ~= "" and key ~= "nil" then
+		return key
+	end
+	return "0"
+end
+
+local function normalizeWaypointList(rawList: any, warnings: { string }): { any }
+	local list: { any } = {}
+	if type(rawList) ~= "table" then
+		return list
+	end
+	local seen: { [string]: boolean } = {}
+	for _, waypoint in rawList do
+		if #list >= MAX_WAYPOINTS then
+			table.insert(warnings, string.format("waypoints truncated to %d entries per place", MAX_WAYPOINTS))
+			break
+		end
+		if type(waypoint) == "table" then
+			local position = normalizeVector(waypoint.position)
+			if position then
+				local name = if type(waypoint.name) == "string" then waypoint.name else ""
+				name = (string.gsub(name, "[%z\1-\31\127]", " "))
+				name = (string.gsub(name, "^%s+", ""))
+				name = (string.gsub(name, "%s+$", ""))
+				if #name > MAX_WAYPOINT_NAME then
+					name = string.sub(name, 1, MAX_WAYPOINT_NAME)
+				end
+				if name == "" then
+					name = "WP " .. tostring(#list + 1)
+				end
+				-- Drop exact duplicate names (the first one wins) so a hand-edited
+				-- file cannot create ambiguous delete/goto targets.
+				local key = string.lower(name)
+				if not seen[key] then
+					seen[key] = true
+					table.insert(list, { name = name, position = position })
+				end
+			end
+		end
+	end
+	return list
+end
+
+-- ---------------------------------------------------------------------------
+-- Validation (pure: no State mutation, no IO). Exposed for tests.
+-- ---------------------------------------------------------------------------
+
+function ModMenu.ConfigValidate(raw: any): (any, { string })
+	local warnings: { string } = {}
+	local result = {
+		schema = SCHEMA,
+		settings = {
+			openKey = "RightShift",
+			accent = nil,
+			autoSave = true,
+			rememberToggles = false,
+		},
+		toggles = {},
+		numbers = {},
+		strings = {},
+		touched = {},
+		waypoints = {},
+		waypointsByPlace = {},
+		savedPosition = nil,
+		savedPositionName = nil,
+		keybinds = {},
+		commandHistory = {},
+	}
+
+	if type(raw) ~= "table" then
+		table.insert(warnings, "config root is not an object")
+		return result, warnings
+	end
+
+	local schema = 1
+	if isFiniteNumber(raw.schema) then
+		schema = math.floor(raw.schema)
+		if schema > SCHEMA then
+			table.insert(warnings, string.format("config schema %d is newer than supported %d; loading known fields", schema, SCHEMA))
+		end
+	end
+	result.schema = math.min(schema, SCHEMA)
+
+	if type(raw.autoSave) == "boolean" then
+		result.settings.autoSave = raw.autoSave
+	elseif raw.autoSave ~= nil then
+		table.insert(warnings, "autoSave ignored (not a boolean)")
+	end
+	if type(raw.rememberToggles) == "boolean" then
+		result.settings.rememberToggles = raw.rememberToggles
+	elseif raw.rememberToggles ~= nil then
+		table.insert(warnings, "rememberToggles ignored (not a boolean)")
+	end
+	if raw.openKey ~= nil then
+		local key = normalizeKeyName(raw.openKey)
+		if key then
+			result.settings.openKey = key
+		else
+			table.insert(warnings, "openKey ignored (unknown key code)")
+		end
+	end
+	if raw.accent ~= nil then
+		local color = normalizeColor(raw.accent)
+		if color then
+			result.settings.accent = color
+		else
+			table.insert(warnings, "accent ignored (invalid colour)")
+		end
+	end
+
+	if type(raw.toggles) == "table" then
+		local count = 0
+		for key, value in raw.toggles do
+			if validId(key) and type(value) == "boolean" and count < MAX_TOGGLES then
+				result.toggles[key] = value
+				count += 1
+			end
+		end
+		if count >= MAX_TOGGLES then
+			table.insert(warnings, string.format("toggles truncated to %d entries", MAX_TOGGLES))
+		end
+	elseif raw.toggles ~= nil then
+		table.insert(warnings, "toggles ignored (not a table)")
+	end
+
+	if type(raw.numbers) == "table" then
+		local count = 0
+		for key, value in raw.numbers do
+			if validId(key) and count < MAX_NUMBERS then
+				local number = normalizeNumber(key, value)
+				if number ~= nil then
+					result.numbers[key] = number
+					count += 1
+				end
+			end
+		end
+	elseif raw.numbers ~= nil then
+		table.insert(warnings, "numbers ignored (not a table)")
+	end
+
+	if type(raw.strings) == "table" then
+		local count = 0
+		for key, value in raw.strings do
+			if validId(key) and type(value) == "string" and #value <= MAX_STRING_LENGTH and count < MAX_STRINGS then
+				result.strings[key] = value
+				count += 1
+			end
+		end
+	elseif raw.strings ~= nil then
+		table.insert(warnings, "strings ignored (not a table)")
+	end
+
+	if type(raw.touched) == "table" then
+		for key, value in raw.touched do
+			if validId(key) and value == true then
+				result.touched[key] = true
+			end
+		end
+	elseif raw.touched ~= nil then
+		table.insert(warnings, "touched ignored (not a table)")
+	end
+
+	-- Shared waypoint list validator, used for both the per-place map and the
+	-- legacy single-list field.
+	local placeCount = 0
+	if type(raw.waypointsByPlace) == "table" then
+		-- The current place must never be the group dropped by the cap: a user
+		-- with 64+ visited places would otherwise lose the map they are on.
+		local placeKey = currentPlaceKey()
+		local keys: { string } = {}
+		if raw.waypointsByPlace[placeKey] ~= nil then
+			table.insert(keys, placeKey)
+		end
+		for key in raw.waypointsByPlace do
+			if key ~= placeKey then
+				table.insert(keys, key)
+			end
+		end
+		for _, key in keys do
+			if placeCount >= MAX_PLACES then
+				table.insert(warnings, string.format("waypointsByPlace capped at %d places", MAX_PLACES))
+				break
+			end
+			local list = raw.waypointsByPlace[key]
+			if validPlaceKey(key) and type(list) == "table" then
+				result.waypointsByPlace[key] = normalizeWaypointList(list, warnings)
+				placeCount += 1
+			elseif key ~= nil then
+				table.insert(warnings, "waypoint group ignored (invalid PlaceId or list)")
+			end
+		end
+	elseif raw.waypointsByPlace ~= nil then
+		table.insert(warnings, "waypointsByPlace ignored (not a table)")
+	end
+
+	if type(raw.waypoints) == "table" then
+		result.waypoints = normalizeWaypointList(raw.waypoints, warnings)
+	elseif raw.waypoints ~= nil then
+		table.insert(warnings, "waypoints ignored (not a table)")
+	end
+
+	if type(raw.savedPosition) == "table" then
+		local position = normalizeVector(raw.savedPosition)
+		if position then
+			result.savedPosition = position
+			if type(raw.savedPositionName) == "string" and #raw.savedPositionName <= 64 then
+				result.savedPositionName = raw.savedPositionName
+			end
+		end
+	end
+
+	if type(raw.keybinds) == "table" then
+		local count = 0
+		for key, command in raw.keybinds do
+			if
+				type(key) == "string"
+				and #key > 0
+				and #key <= 32
+				and type(command) == "string"
+				and #command > 0
+				and #command <= MAX_COMMAND_LENGTH
+				and not string.find(command, "[\r\n]")
+				and count < MAX_KEYBINDS
+			then
+				result.keybinds[key] = command
+				count += 1
+			end
+		end
+		if count >= MAX_KEYBINDS then
+			table.insert(warnings, string.format("keybinds truncated to %d entries", MAX_KEYBINDS))
+		end
+	elseif raw.keybinds ~= nil then
+		table.insert(warnings, "keybinds ignored (not a table)")
+	end
+
+	if type(raw.commandHistory) == "table" then
+		for _, entry in raw.commandHistory do
+			if #result.commandHistory >= MAX_HISTORY then
+				break
+			end
+			if type(entry) == "string" and entry ~= "" and #entry <= MAX_STRING_LENGTH then
+				table.insert(result.commandHistory, entry)
+			end
+		end
+	elseif raw.commandHistory ~= nil then
+		table.insert(warnings, "commandHistory ignored (not a table)")
+	end
+
+	return result, warnings
+end
+
+-- ---------------------------------------------------------------------------
+-- Apply validated data to live State
+-- ---------------------------------------------------------------------------
+
+local function applyValidated(data: any)
+	local State = ModMenu.State
+	local settings = data.settings
+	State.settings.autoSave = settings.autoSave
+	State.settings.rememberToggles = settings.rememberToggles
+	if settings.openKey then
+		if type(State.setOpenKey) == "function" then
+			State.setOpenKey(settings.openKey)
+		else
+			local key = Enum.KeyCode[settings.openKey]
+			if key then
+				State.settings.openKey = key
+				State.strings["settings.openKey"] = key.Name
+			end
+		end
+	end
+	if settings.accent then
+		State.settings.accent = settings.accent
+	end
+
+	for key, value in data.numbers do
+		State.numbers[key] = value
+	end
+	-- Keep the whole saved toggle map so a save while rememberToggles is off
+	-- can merge it back instead of silently erasing the user's choices.
+	if type(State.savedToggles) ~= "table" then
+		State.savedToggles = {}
+	end
+	if type(State.dirtyToggles) ~= "table" then
+		State.dirtyToggles = {}
+	end
+	table.clear(State.savedToggles)
+	table.clear(State.dirtyToggles)
+	for key, value in data.toggles do
+		State.savedToggles[key] = value
+	end
+	-- Rebuild live toggles from the file instead of layering onto whatever was
+	-- there before (a manual reload must not keep stale session values).
+	table.clear(State.toggles)
+	for key, value in data.toggles do
+		-- Feature toggles are only restored when the user opted in. Preferences
+		-- ("settings.") are always restored so the background choice survives.
+		if State.settings.rememberToggles or string.sub(key, 1, 9) == "settings." then
+			State.toggles[key] = value
+		end
+	end
+	for key, value in data.strings do
+		-- settings.openKey has one canonical source (State.settings.openKey).
+		-- Ignore a stale legacy dropdown string so it cannot drift after load.
+		if key ~= "settings.openKey" then
+			State.strings[key] = value
+		end
+	end
+	if type(State.getOpenKeyName) == "function" then
+		State.strings["settings.openKey"] = State.getOpenKeyName()
+	else
+		local key = State.settings.openKey
+		State.strings["settings.openKey"] = if typeof(key) == "EnumItem" then key.Name else tostring(key)
+	end
+	for key in data.touched do
+		State.touched[key] = true
+	end
+	-- Schema 3: rebuild the per-place map, then migrate any legacy single list
+	-- into the current place. `State.waypoints` becomes a live alias for that
+	-- current-place list so older feature code keeps working.
+	if type(State.waypointsByPlace) ~= "table" then
+		State.waypointsByPlace = {}
+	end
+	table.clear(State.waypointsByPlace)
+	for placeKey, list in data.waypointsByPlace do
+		local copy: { any } = {}
+		for _, waypoint in list do
+			table.insert(copy, { name = waypoint.name, position = waypoint.position })
+		end
+		State.waypointsByPlace[placeKey] = copy
+	end
+	local placeKey = currentPlaceKey()
+	local current = State.waypointsByPlace[placeKey]
+	if not current then
+		current = {}
+		State.waypointsByPlace[placeKey] = current
+	end
+	for _, waypoint in data.waypoints do
+		local duplicate = false
+		for _, existing in current do
+			if string.lower(existing.name) == string.lower(waypoint.name) then
+				duplicate = true
+				break
+			end
+		end
+		if not duplicate then
+			table.insert(current, { name = waypoint.name, position = waypoint.position })
+		end
+	end
+	State.waypoints = current
+	State.savedPosition = data.savedPosition
+	State.savedPositionName = data.savedPositionName
+
+	table.clear(State.keybinds)
+	for key, command in data.keybinds do
+		State.keybinds[key] = command
+	end
+	table.clear(State.commandHistory)
+	for _, entry in data.commandHistory do
+		table.insert(State.commandHistory, entry)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Public API
+-- ---------------------------------------------------------------------------
+
+local lastSaveErrorAt = 0
+
+local function serializeWaypointList(list: any): { any }
+	local out: { any } = {}
+	if type(list) ~= "table" then
+		return out
+	end
+	for _, waypoint in list do
+		if type(waypoint) == "table" and waypoint.position then
+			out[#out + 1] = {
+				name = tostring(waypoint.name or ("WP " .. tostring(#out + 1))),
+				position = { x = waypoint.position.X, y = waypoint.position.Y, z = waypoint.position.Z },
+			}
+		end
+	end
+	return out
+end
+
+local function reportSaveError(message: string)
+	warn("[ModMenu] could not save config: " .. message)
+	if os.clock() - lastSaveErrorAt < 5 then
+		return
+	end
+	lastSaveErrorAt = os.clock()
+	if type(ModMenu.Notify) == "function" then
+		pcall(ModMenu.Notify, "Config", "Could not save settings: " .. message)
 	end
 end
 
 ModMenu.Config = {
 	path = CONFIG_PATH,
 	repoBase = REPO_BASE,
-	load = function()
+	schema = SCHEMA,
+	version = MENU_VERSION,
+	numberLimits = NUMBER_LIMITS,
+
+	load = function(): (boolean, { string })
 		local raw = safeRead(CONFIG_PATH)
-		if not raw then return end
+		if not raw then
+			return true, {}
+		end
 		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
-		if not ok or type(decoded) ~= "table" then return end
-		if type(decoded.autoSave) == "boolean" then
-			ModMenu.State.settings.autoSave = decoded.autoSave
+		if not ok or type(decoded) ~= "table" then
+			local message = "config is not valid JSON; using defaults"
+			warn("[ModMenu] " .. message)
+			return false, { message }
 		end
-		if type(decoded.rememberToggles) == "boolean" then
-			ModMenu.State.settings.rememberToggles = decoded.rememberToggles
+		local data, warnings = ModMenu.ConfigValidate(decoded)
+		applyValidated(data)
+		for _, warning in warnings do
+			warn("[ModMenu] config: " .. warning)
 		end
-		if type(decoded.openKey) == "string" then
-			local k = Enum.KeyCode[decoded.openKey]
-			if k then
-				ModMenu.State.settings.openKey = k
-			end
-		end
-		if type(decoded.accent) == "table" then
-			local a = decoded.accent
-			if type(a.r) == "number" and type(a.g) == "number" and type(a.b) == "number" then
-				ModMenu.State.settings.accent = Color3.new(a.r, a.g, a.b)
-			end
-		end
-		-- Feature toggles are only restored when the user opted in. Preferences
-		-- ("settings.") are always restored so the background on/off choice
-		-- survives a reload even with "Remember Toggles" left off.
-		if type(decoded.toggles) == "table" then
-			for k, v in decoded.toggles do
-				if
-					type(v) == "boolean"
-					and (ModMenu.State.settings.rememberToggles or string.sub(k, 1, 9) == "settings.")
-				then
-					ModMenu.State.toggles[k] = v
-				end
-			end
-		end
-		if type(decoded.numbers) == "table" then
-			for k, v in decoded.numbers do
-				if type(v) == "number" then
-					ModMenu.State.numbers[k] = v
-				end
-			end
-		end
-		if type(decoded.touched) == "table" then
-			for k, v in decoded.touched do
-				if type(k) == "string" and v == true then
-					ModMenu.State.touched[k] = true
-				end
-			end
-		end
-		-- Dropdown selections (view target, player-info target, open key) were
-		-- previously never serialized, so they reset every run.
-		if type(decoded.strings) == "table" then
-			for k, v in decoded.strings do
-				if type(k) == "string" and type(v) == "string" then
-					ModMenu.State.strings[k] = v
-				end
-			end
-		end
-		if type(decoded.savedPosition) == "table" then
-			ModMenu.State.savedPosition = Vector3.new(decoded.savedPosition.x or 0, decoded.savedPosition.y or 0, decoded.savedPosition.z or 0)
-			ModMenu.State.savedPositionName = decoded.savedPositionName
-		end
-		if type(decoded.waypoints) == "table" then
-			table.clear(ModMenu.State.waypoints)
-			for _, wp in decoded.waypoints do
-				if type(wp) == "table" and type(wp.position) == "table" then
-					local pos = wp.position
-					table.insert(ModMenu.State.waypoints, {
-						name = type(wp.name) == "string" and wp.name or ("WP " .. tostring(#ModMenu.State.waypoints + 1)),
-						position = Vector3.new(pos.x or 0, pos.y or 0, pos.z or 0),
-					})
-				end
-			end
-		end
+		return true, warnings
 	end,
-	save = function(force: boolean?)
+
+	save = function(force: boolean?): (boolean, string?)
 		if not force and not ModMenu.State.settings.autoSave then
-			return
+			return true, "skipped"
 		end
-		local accent = ModMenu.State.settings.accent
-		local openKey = ModMenu.State.settings.openKey
-		local waypoints = {}
-		for _, wp in ModMenu.State.waypoints do
-			waypoints[#waypoints + 1] = {
-				name = wp.name,
-				position = { x = wp.position.X, y = wp.position.Y, z = wp.position.Z },
-			}
+		local State = ModMenu.State
+		local accent = State.settings.accent
+		local openKey = State.settings.openKey
+		-- Persist the per-place map plus a legacy `waypoints` mirror for the
+		-- current place. Older builds (schema 1/2) keep reading the mirror, and
+		-- re-loading this file prefers the map and does not duplicate entries.
+		local waypointsByPlace = {}
+		for placeKey, list in State.waypointsByPlace do
+			if type(placeKey) == "string" and type(list) == "table" then
+				waypointsByPlace[placeKey] = serializeWaypointList(list)
+			end
 		end
+		local currentKey = currentPlaceKey()
+		local currentList = State.waypointsByPlace[currentKey]
+		if (not currentList or #currentList == 0) and type(State.waypoints) == "table" then
+			currentList = State.waypoints
+		end
+		if currentList then
+			waypointsByPlace[currentKey] = serializeWaypointList(currentList)
+		end
+		local waypoints = serializeWaypointList(currentList or {})
+		local toggles = {}
+		for key, value in State.toggles do
+			if type(key) == "string" and type(value) == "boolean" then
+				toggles[key] = value
+			end
+		end
+		-- rememberToggles=false starts features off but must not destroy the
+		-- values saved in the file. Merge any saved id the user did not touch
+		-- this session; an explicit toggle (dirty) always wins. When
+		-- rememberToggles is true the live table is authoritative (features may
+		-- self-disable at runtime, e.g. a missing executor capability).
+		if not State.settings.rememberToggles and type(State.savedToggles) == "table" then
+			local dirty = if type(State.dirtyToggles) == "table" then State.dirtyToggles else {}
+			for key, value in State.savedToggles do
+				if type(key) == "string" and type(value) == "boolean" and not dirty[key] then
+					toggles[key] = value
+				end
+			end
+		end
+		local numbers = {}
+		for key, value in State.numbers do
+			if type(key) == "string" and isFiniteNumber(value) then
+				numbers[key] = value
+			end
+		end
+		local keybinds = {}
+		for key, command in State.keybinds do
+			if type(key) == "string" and type(command) == "string" then
+				keybinds[key] = command
+			end
+		end
+		local strings = {}
+		for key, value in State.strings do
+			if type(key) == "string" and type(value) == "string" then
+				strings[key] = value
+			end
+		end
+		-- Never persist a stale openKey dropdown string: settings is canonical.
+		local openKeyName = typeof(openKey) == "EnumItem" and openKey.Name or tostring(openKey)
+		strings["settings.openKey"] = openKeyName
 		local data = {
-			openKey = typeof(openKey) == "EnumItem" and openKey.Name or tostring(openKey),
+			schema = SCHEMA,
+			menuVersion = MENU_VERSION,
+			openKey = openKeyName,
 			accent = { r = accent.R, g = accent.G, b = accent.B },
-			autoSave = ModMenu.State.settings.autoSave,
-			rememberToggles = ModMenu.State.settings.rememberToggles,
-			toggles = ModMenu.State.toggles,
-			numbers = ModMenu.State.numbers,
-			touched = ModMenu.State.touched,
-			strings = ModMenu.State.strings,
+			autoSave = State.settings.autoSave,
+			rememberToggles = State.settings.rememberToggles,
+			toggles = toggles,
+			numbers = numbers,
+			touched = State.touched,
+			strings = strings,
 			waypoints = waypoints,
-			savedPosition = ModMenu.State.savedPosition and {
-				x = ModMenu.State.savedPosition.X,
-				y = ModMenu.State.savedPosition.Y,
-				z = ModMenu.State.savedPosition.Z,
+			waypointsByPlace = waypointsByPlace,
+			savedPosition = State.savedPosition and {
+				x = State.savedPosition.X,
+				y = State.savedPosition.Y,
+				z = State.savedPosition.Z,
 			} or nil,
-			savedPositionName = ModMenu.State.savedPositionName,
+			savedPositionName = State.savedPositionName,
+			keybinds = keybinds,
+			commandHistory = State.commandHistory,
 		}
 		local ok, encoded = pcall(HttpService.JSONEncode, HttpService, data)
-		if ok then
-			safeWrite(CONFIG_PATH, encoded)
+		if not ok or type(encoded) ~= "string" then
+			local message = "JSON encode failed: " .. tostring(encoded)
+			reportSaveError(message)
+			return false, message
 		end
+		local wrote, writeError = safeWrite(CONFIG_PATH, encoded)
+		if not wrote then
+			reportSaveError(writeError or "unknown write error")
+			return false, writeError
+		end
+		lastSaveErrorAt = 0
+		return true, nil
 	end,
+
 	reset = function()
 		-- Back to first-run defaults in memory. Does not touch the file.
-		ModMenu.State.settings.openKey = Enum.KeyCode.RightShift
-		ModMenu.State.settings.accent = Color3.fromRGB(255, 143, 180)
-		ModMenu.State.settings.autoSave = true
-		ModMenu.State.settings.rememberToggles = false
-		table.clear(ModMenu.State.toggles)
-		table.clear(ModMenu.State.numbers)
-		table.clear(ModMenu.State.strings)
-		table.clear(ModMenu.State.touched)
-		table.clear(ModMenu.State.waypoints)
+		local State = ModMenu.State
+		State.settings.accent = Color3.fromRGB(255, 143, 180)
+		State.settings.autoSave = true
+		State.settings.rememberToggles = false
+		table.clear(State.toggles)
+		if type(State.savedToggles) == "table" then
+			table.clear(State.savedToggles)
+		else
+			State.savedToggles = {}
+		end
+		if type(State.dirtyToggles) == "table" then
+			table.clear(State.dirtyToggles)
+		else
+			State.dirtyToggles = {}
+		end
+		table.clear(State.numbers)
+		table.clear(State.strings)
+		table.clear(State.touched)
+		-- One synchronized source for the open key (settings + strings).
+		if type(State.setOpenKey) == "function" then
+			State.setOpenKey(Enum.KeyCode.RightShift)
+		else
+			State.settings.openKey = Enum.KeyCode.RightShift
+			State.strings["settings.openKey"] = "RightShift"
+		end
+		if type(State.waypointsByPlace) == "table" then
+			table.clear(State.waypointsByPlace)
+		else
+			State.waypointsByPlace = {}
+		end
+		table.clear(State.waypoints)
+		table.clear(State.keybinds)
+		table.clear(State.commandHistory)
 		-- Re-seed the preference toggles so the Settings UI can be re-synced to
 		-- the defaults after a wipe instead of showing stale values.
-		ModMenu.State.toggles["settings.backgroundImage"] = true
-		ModMenu.State.toggles["settings.autoSave"] = true
-		ModMenu.State.toggles["settings.rememberToggles"] = false
-		ModMenu.State.savedPosition = nil
-		ModMenu.State.savedPositionName = nil
+		State.toggles["settings.backgroundImage"] = true
+		State.toggles["settings.autoSave"] = true
+		State.toggles["settings.rememberToggles"] = false
+		State.savedPosition = nil
+		State.savedPositionName = nil
 	end,
-	wipe = function()
-		-- Delete the saved file where the executor allows, else overwrite it empty,
-		-- then reset the in-memory state so the running menu matches.
-		-- `delfile` only exists on some executors; when it is missing (or the
-		-- delete fails) fall back to overwriting the file with an empty config.
+
+	wipe = function(): (boolean, string?)
+		-- Delete the saved file where the executor allows, else overwrite it with
+		-- an empty object, then reset in-memory state so the running menu matches.
 		local removed = false
 		if type(delfile) == "function" then
 			removed = (pcall(delfile, CONFIG_PATH))
 		end
 		if not removed then
-			safeWrite(CONFIG_PATH, "{}")
+			local ok, err = safeWrite(CONFIG_PATH, "{}")
+			if not ok then
+				reportSaveError(err or "could not overwrite config")
+				ModMenu.Config.reset()
+				return false, err
+			end
 		end
 		ModMenu.Config.reset()
+		return true, nil
 	end,
 }
 
 pcall(ModMenu.Config.load)
+end
+
+-- ===== src\core\commands.lua =====
+do
+--!strict
+-- core/commands.luau
+-- Command registry + parser for the in-game palette, keybinds and API callers.
+--
+-- Design rules:
+--   * Names and aliases are case-insensitive. Lookup only ever walks the
+--     registry - user input is NEVER passed to loadstring/load/require, so a
+--     command line cannot execute arbitrary Lua.
+--   * Tokenizing is quote-aware ("two words", 'two words') with backslash
+--     escapes inside double quotes.
+--   * Segments can be chained with `&&` (outside quotes) up to CHAIN_MAX.
+--     `;` is deliberately NOT a separator: Reviz/ShatterVast own that prefix.
+--   * Every command declares its arguments; values are coerced and validated
+--     before the handler runs, so handlers receive numbers/booleans/enums.
+--   * Output is plain text (help/cmds, errors, results) for the palette
+--     transcript and programmatic callers.
+
+ModMenu = ModMenu or {}
+ModMenu.Commands = {}
+
+local Commands = ModMenu.Commands
+
+Commands.registry = {}
+Commands.order = {}
+Commands.aliases = {}
+Commands.CHAIN_MAX = 8
+Commands.TOKEN_MAX = 64
+Commands.INPUT_MAX = 1024
+Commands.HISTORY_MAX = 50
+
+-- History lives in State so Config can persist it and Wipe can clear it.
+local history = ModMenu.State and ModMenu.State.commandHistory
+if type(history) ~= "table" then
+	history = {}
+	if ModMenu.State then
+		ModMenu.State.commandHistory = history
+	end
+end
+Commands.history = history
+
+local function trim(value: string): string
+	return (string.gsub(string.gsub(value, "^%s+", ""), "%s+$", ""))
+end
+Commands.trim = trim
+
+local function lower(value: string): string
+	return string.lower(value)
+end
+
+local function isFinite(value: any): boolean
+	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+-- Strip one optional prefix so `/help`, `>help` and `help` all work. The
+-- palette documents plain commands; this is only tolerance for muscle memory.
+local function stripPrefix(segment: string): string
+	local first = string.sub(segment, 1, 1)
+	if first == "/" or first == ">" then
+		return trim(string.sub(segment, 2))
+	end
+	return trim(segment)
+end
+
+-- Split a command line on unquoted `&&`, preserving quotes/escapes for the
+-- tokenizer. Returns nil + error for unbalanced quotes.
+function Commands.splitChain(input: string): ({ string }?, string?)
+	local segments: { string } = {}
+	local buffer: { string } = {}
+	local quote: string? = nil
+	local i = 1
+	local n = #input
+	while i <= n do
+		local char = string.sub(input, i, i)
+		if quote then
+			table.insert(buffer, char)
+			if char == "\\" and quote == '"' then
+				local nextChar = string.sub(input, i + 1, i + 1)
+				if nextChar ~= "" then
+					table.insert(buffer, nextChar)
+					i += 2
+					continue
+				end
+			elseif char == quote then
+				quote = nil
+			end
+			i += 1
+		elseif char == '"' or char == "'" then
+			quote = char
+			table.insert(buffer, char)
+			i += 1
+		elseif char == "&" and string.sub(input, i + 1, i + 1) == "&" then
+			table.insert(segments, table.concat(buffer))
+			buffer = {}
+			i += 2
+		else
+			table.insert(buffer, char)
+			i += 1
+		end
+	end
+	if quote then
+		return nil, "unterminated quote"
+	end
+	table.insert(segments, table.concat(buffer))
+
+	local cleaned: { string } = {}
+	for _, segment in segments do
+		local value = stripPrefix(segment)
+		if value ~= "" then
+			table.insert(cleaned, value)
+		end
+	end
+	if #cleaned == 0 then
+		return nil, "empty command"
+	end
+	if #cleaned > Commands.CHAIN_MAX then
+		return nil, string.format("too many chained commands (max %d)", Commands.CHAIN_MAX)
+	end
+	return cleaned, nil
+end
+
+-- Quote-aware tokenizer. Double quotes support \" \\ \n \t; single quotes are
+-- literal. Empty quoted strings are preserved as empty tokens.
+function Commands.tokenize(segment: string): ({ string }?, string?)
+	if #segment > Commands.INPUT_MAX then
+		return nil, "command is too long"
+	end
+	local tokens: { string } = {}
+	local i = 1
+	local n = #segment
+	while i <= n do
+		local char = string.sub(segment, i, i)
+		if char == " " or char == "\t" or char == "\n" or char == "\r" then
+			i += 1
+		elseif char == '"' or char == "'" then
+			local quote = char
+			local buffer: { string } = {}
+			local closed = false
+			i += 1
+			while i <= n do
+				local current = string.sub(segment, i, i)
+				if current == "\\" and quote == '"' then
+					local nextChar = string.sub(segment, i + 1, i + 1)
+					if nextChar == '"' or nextChar == "\\" then
+						table.insert(buffer, nextChar)
+						i += 2
+					elseif nextChar == "n" then
+						table.insert(buffer, "\n")
+						i += 2
+					elseif nextChar == "t" then
+						table.insert(buffer, "\t")
+						i += 2
+					else
+						table.insert(buffer, current)
+						i += 1
+					end
+				elseif current == quote then
+					closed = true
+					i += 1
+					break
+				else
+					table.insert(buffer, current)
+					i += 1
+				end
+			end
+			if not closed then
+				return nil, "unterminated quote"
+			end
+			table.insert(tokens, table.concat(buffer))
+		else
+			local start = i
+			while i <= n do
+				local current = string.sub(segment, i, i)
+				if current == " " or current == "\t" or current == "\n" or current == "\r" then
+					break
+				end
+				i += 1
+			end
+			table.insert(tokens, string.sub(segment, start, i - 1))
+		end
+		if #tokens > Commands.TOKEN_MAX then
+			return nil, string.format("too many arguments (max %d)", Commands.TOKEN_MAX)
+		end
+	end
+	return tokens, nil
+end
+
+function Commands.resolve(name: string): any?
+	local key = Commands.aliases[lower(name)]
+	if key then
+		return Commands.registry[key]
+	end
+	return nil
+end
+
+local NAME_PATTERN = "^[%a][%w_%-]*$"
+
+function Commands.register(def: any): boolean
+	if type(def) ~= "table" or type(def.name) ~= "string" or type(def.run) ~= "function" then
+		warn("[ModMenu] Commands.register: def needs a string name and a run function")
+		return false
+	end
+	local name = lower(def.name)
+	if not string.match(name, NAME_PATTERN) then
+		warn("[ModMenu] Commands.register: invalid name " .. tostring(def.name))
+		return false
+	end
+	if Commands.registry[name] then
+		warn("[ModMenu] Commands.register: duplicate command " .. name)
+		return false
+	end
+	def.name = name
+	def.aliases = def.aliases or {}
+	def.group = def.group or "General"
+	def.description = def.description or ""
+	def.usage = def.usage or name
+	Commands.registry[name] = def
+	Commands.aliases[name] = name
+	table.insert(Commands.order, def)
+	for _, alias in def.aliases do
+		local key = lower(alias)
+		if Commands.aliases[key] then
+			warn(string.format("[ModMenu] Commands.register: alias %q for %q already taken", key, name))
+		else
+			Commands.aliases[key] = name
+		end
+	end
+	return true
+end
+
+function Commands.alias(name: string, alias: string): boolean
+	local def = Commands.resolve(name)
+	if not def then
+		return false
+	end
+	local key = lower(alias)
+	if Commands.aliases[key] then
+		return false
+	end
+	Commands.aliases[key] = def.name
+	table.insert(def.aliases, key)
+	return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Argument handling
+-- ---------------------------------------------------------------------------
+
+local BOOLEAN_WORDS: { [string]: boolean } = {
+	on = true,
+	["true"] = true,
+	yes = true,
+	enable = true,
+	enabled = true,
+	["1"] = true,
+	off = false,
+	["false"] = false,
+	no = false,
+	disable = false,
+	disabled = false,
+	["0"] = false,
+}
+
+local function parseBoolean(raw: string): boolean?
+	local value = BOOLEAN_WORDS[lower(raw)]
+	return value
+end
+Commands.parseBoolean = parseBoolean
+
+local function parseNumber(raw: string, spec: any): (number?, string?)
+	local value = tonumber(raw)
+	if not isFinite(value) then
+		return nil, string.format("%s must be a number", spec.name)
+	end
+	if type(spec.min) == "number" and value < spec.min then
+		return nil, string.format("%s must be >= %g", spec.name, spec.min)
+	end
+	if type(spec.max) == "number" and value > spec.max then
+		return nil, string.format("%s must be <= %g", spec.name, spec.max)
+	end
+	return value, nil
+end
+
+-- Returns ctx.args (name -> value) and ctx.argv (ordered list), or error text.
+local function validateArgs(def: any, tokens: { string }, first: number): (any?, string?)
+	local args: { [string]: any } = {}
+	local argv: { any } = {}
+	local specs = def.args or {}
+	local index = first
+	for _, spec in specs do
+		local raw: string? = nil
+		if spec.type == "rest" then
+			if index <= #tokens then
+				local parts: { string } = {}
+				for i = index, #tokens do
+					table.insert(parts, tokens[i])
+				end
+				raw = table.concat(parts, " ")
+				index = #tokens + 1
+			end
+		elseif index <= #tokens then
+			raw = tokens[index]
+			index += 1
+		end
+
+		if raw == nil then
+			if spec.required then
+				return nil, string.format("missing argument <%s>", spec.name)
+			end
+			if spec.default ~= nil then
+				args[spec.name] = spec.default
+				table.insert(argv, spec.default)
+			end
+		else
+			local value: any = raw
+			local err: string? = nil
+			if spec.type == "boolean" then
+				local parsed = parseBoolean(raw)
+				if parsed == nil then
+					err = string.format("%s must be on/off", spec.name)
+				else
+					value = parsed
+				end
+			elseif spec.type == "number" then
+				local parsed: number?
+				parsed, err = parseNumber(raw, spec)
+				value = parsed
+			elseif spec.type == "choice" then
+				local allowed = false
+				for _, choice in spec.choices or {} do
+					if lower(choice) == lower(raw) then
+						value = choice
+						allowed = true
+						break
+					end
+				end
+				if not allowed then
+					err = string.format("%s must be one of: %s", spec.name, table.concat(spec.choices or {}, ", "))
+				end
+			elseif spec.type == "key" then
+				value = raw
+			else
+				if raw == "" and spec.required then
+					err = string.format("%s cannot be empty", spec.name)
+				end
+				value = raw
+			end
+			if err then
+				return nil, err
+			end
+			args[spec.name] = value
+			table.insert(argv, value)
+		end
+	end
+
+	if index <= #tokens and not def.allowExtra then
+		return nil, string.format("too many arguments (usage: %s)", def.usage)
+	end
+	return { args = args, argv = argv }, nil
+end
+
+-- ---------------------------------------------------------------------------
+-- History
+-- ---------------------------------------------------------------------------
+
+function Commands.pushHistory(line: string)
+	local value = trim(line)
+	if value == "" then
+		return
+	end
+	if history[1] == value then
+		return
+	end
+	table.insert(history, 1, value)
+	while #history > Commands.HISTORY_MAX do
+		table.remove(history)
+	end
+	if ModMenu.Config and type(ModMenu.Config.save) == "function" then
+		pcall(ModMenu.Config.save)
+	end
+end
+
+function Commands.clearHistory()
+	table.clear(history)
+end
+
+-- ---------------------------------------------------------------------------
+-- Execution
+-- ---------------------------------------------------------------------------
+
+local function formatError(def: any, message: string): string
+	return string.format("%s\nusage: %s", message, def.usage)
+end
+
+local function runSegment(segment: string, opts: any): (boolean, string)
+	local tokens, tokenError = Commands.tokenize(segment)
+	if not tokens then
+		return false, "Error: " .. tostring(tokenError)
+	end
+	if #tokens == 0 then
+		return true, ""
+	end
+
+	local name = lower(tokens[1])
+	if string.sub(name, 1, 1) == ";" then
+		return false, "The ';' prefix is reserved for Reviz/ShatterVast. Type commands without a prefix."
+	end
+	local def = Commands.resolve(name)
+	if not def then
+		local suggestions = Commands.suggest(name, 1)
+		if #suggestions > 0 then
+			return false, string.format("Unknown command: %s\nDid you mean: %s", tokens[1], suggestions[1].def.name)
+		end
+		return false, string.format("Unknown command: %s (try 'cmds')", tokens[1])
+	end
+
+	local validated, argError = validateArgs(def, tokens, 2)
+	if not validated then
+		return false, formatError(def, "Error: " .. tostring(argError))
+	end
+
+	local ctx = {
+		name = def.name,
+		command = def,
+		args = validated.args,
+		argv = validated.argv,
+		tokens = if def.allowExtra then { table.unpack(tokens, 2) } else validated.argv,
+		raw = segment,
+		options = opts or {},
+	}
+	local ok, first, second = pcall(def.run, ctx)
+	if not ok then
+		return false, string.format("Error in %s: %s", def.name, tostring(first))
+	end
+	if first == false then
+		return false, tostring(second or "command failed")
+	end
+	if type(first) == "string" then
+		return true, first
+	end
+	if type(second) == "string" then
+		return true, second
+	end
+	if first == nil or first == true then
+		return true, ""
+	end
+	return true, tostring(first)
+end
+
+-- Run a full command line (one or more `&&`-chained segments). Returns
+-- (ok, output) where output is the joined text of every segment. All segments
+-- run even when one fails so a chain reports every problem at once.
+function Commands.run(input: string, opts: any?): (boolean, string)
+	if type(input) ~= "string" then
+		return false, "Error: command must be text"
+	end
+	local options = opts or {}
+	local segments, chainError = Commands.splitChain(input)
+	if not segments then
+		return false, "Error: " .. tostring(chainError)
+	end
+
+	-- Record BEFORE running. pushHistory() persists the config, and a command
+	-- like `wipe` deletes that file: recording afterwards would immediately
+	-- recreate it from the palette. Pre-execution recording keeps history and
+	-- leaves wipe's deletion authoritative.
+	if options.record ~= false then
+		Commands.pushHistory(input)
+	end
+
+	local ok = true
+	local outputs: { string } = {}
+	for _, segment in segments do
+		local segmentOk, output = runSegment(segment, options)
+		if not segmentOk then
+			ok = false
+		end
+		if output ~= "" then
+			table.insert(outputs, output)
+		end
+	end
+	return ok, table.concat(outputs, "\n")
+end
+
+-- Run without touching history (used by keybinds so held keys do not flood it).
+function Commands.execute(input: string): (boolean, string)
+	return Commands.run(input, { record = false })
+end
+
+-- ---------------------------------------------------------------------------
+-- Discovery / help
+-- ---------------------------------------------------------------------------
+
+function Commands.list(): { any }
+	local copy = table.clone(Commands.order)
+	table.sort(copy, function(a, b)
+		return a.name < b.name
+	end)
+	return copy
+end
+
+local function startsWith(value: string, prefix: string): boolean
+	return string.sub(value, 1, #prefix) == prefix
+end
+
+function Commands.suggest(prefix: string, limit: number?): { any }
+	local query = lower(trim(prefix))
+	local results: { any } = {}
+	for _, def in Commands.order do
+		local best: number? = nil
+		local names: { string } = { def.name }
+		for _, alias in def.aliases do
+			table.insert(names, alias)
+		end
+		for _, name in names do
+			local candidate = lower(name)
+			if query == "" or candidate == query then
+				best = 0
+			elseif startsWith(candidate, query) then
+				best = if best == nil then 1 else math.min(best, 1)
+			elseif string.find(candidate, query, 1, true) then
+				best = if best == nil then 2 else math.min(best, 2)
+			end
+		end
+		if best ~= nil then
+			table.insert(results, { def = def, score = best })
+		end
+	end
+	table.sort(results, function(a, b)
+		if a.score ~= b.score then
+			return a.score < b.score
+		end
+		return a.def.name < b.def.name
+	end)
+	local max = limit or 8
+	local limited: { any } = {}
+	for i = 1, math.min(max, #results) do
+		limited[i] = results[i]
+	end
+	return limited
+end
+
+function Commands.formatDef(def: any): string
+	local lines: { string } = {}
+	local aliasText = if #def.aliases > 0 then "  (aliases: " .. table.concat(def.aliases, ", ") .. ")" else ""
+	table.insert(lines, def.name .. aliasText)
+	table.insert(lines, "  " .. (def.description ~= "" and def.description or "No description."))
+	table.insert(lines, "  usage: " .. def.usage)
+	return table.concat(lines, "\n")
+end
+
+function Commands.help(name: string?): (boolean, string)
+	if name and trim(name) ~= "" then
+		local def = Commands.resolve(trim(name))
+		if not def then
+			return false, string.format("Unknown command: %s", name)
+		end
+		return true, Commands.formatDef(def)
+	end
+	local groups: { [string]: { any } } = {}
+	local groupOrder: { string } = {}
+	for _, def in Commands.list() do
+		if not groups[def.group] then
+			groups[def.group] = {}
+			table.insert(groupOrder, def.group)
+		end
+		table.insert(groups[def.group], def)
+	end
+	table.sort(groupOrder)
+	local lines: { string } = {}
+	table.insert(lines, string.format("%d commands. Type 'help <command>' or 'cmds'.", #Commands.order))
+	for _, group in groupOrder do
+		table.insert(lines, "")
+		table.insert(lines, "[" .. group .. "]")
+		for _, def in groups[group] do
+			local aliasText = if #def.aliases > 0 then " (" .. table.concat(def.aliases, ", ") .. ")" else ""
+			table.insert(lines, string.format("  %s%s - %s", def.name, aliasText, def.description))
+		end
+	end
+	return true, table.concat(lines, "\n")
+end
+end
+
+-- ===== src\core\keybinds.lua =====
+do
+--!strict
+-- core/keybinds.luau
+-- Persistent single-key command bindings.
+--
+-- Bindings live in State.keybinds (key name -> command line) so Config saves
+-- them and Wipe clears them. Key names are normalised to Enum.KeyCode names
+-- ("f" -> "F", "rshift" -> "RightShift"). Dispatch goes through the command
+-- registry - never through loadstring - and is skipped while the user is
+-- typing in any TextBox, while the palette is open, or when the game already
+-- consumed the input (gameProcessed).
+--
+-- Re-execution safety: start() clears the previous run's "keybinds" connection
+-- bucket before connecting, and Config is the only writer of the map.
+
+ModMenu = ModMenu or {}
+ModMenu.Keybinds = {}
+
+local Keybinds = ModMenu.Keybinds
+local State = ModMenu.State
+
+Keybinds.MAX = 64
+
+local KEY_ALIASES: { [string]: string } = {
+	lshift = "LeftShift",
+	rshift = "RightShift",
+	lctrl = "LeftControl",
+	rctrl = "RightControl",
+	ctrl = "LeftControl",
+	control = "LeftControl",
+	lalt = "LeftAlt",
+	ralt = "RightAlt",
+	alt = "LeftAlt",
+	space = "Space",
+	spacebar = "Space",
+	enter = "Return",
+	esc = "Escape",
+	del = "Delete",
+	ins = "Insert",
+	pgup = "PageUp",
+	pgdn = "PageDown",
+	up = "Up",
+	down = "Down",
+	left = "Left",
+	right = "Right",
+	backspace = "Backspace",
+	tab = "Tab",
+}
+
+function Keybinds.normalizeKey(name: string): string?
+	if type(name) ~= "string" then
+		return nil
+	end
+	local compact = string.gsub(name, "%s+", "")
+	if compact == "" then
+		return nil
+	end
+	local alias = KEY_ALIASES[string.lower(compact)]
+	if alias then
+		return alias
+	end
+	if Enum and Enum.KeyCode then
+		local ok, direct = pcall(function()
+			return Enum.KeyCode[compact]
+		end)
+		if ok and direct then
+			return direct.Name
+		end
+		for _, item in Enum.KeyCode:GetEnumItems() do
+			if string.lower(item.Name) == string.lower(compact) then
+				return item.Name
+			end
+		end
+	end
+	return nil
+end
+
+-- Keys the menu owns. Binding them would make the menu/palette unusable.
+function Keybinds.reservedKeys(): { [string]: string }
+	local reserved: { [string]: string } = {
+		Escape = "closes the menu/palette",
+		Tab = "palette autocomplete",
+		Return = "palette run",
+		KeypadEnter = "palette run",
+	}
+	local openKey = State.settings.openKey
+	local openName = if typeof(openKey) == "EnumItem" then openKey.Name else tostring(openKey)
+	reserved[openName] = "opens/closes the menu"
+	return reserved
+end
+
+function Keybinds.isReserved(keyName: string): (boolean, string?)
+	local reserved = Keybinds.reservedKeys()
+	local reason = reserved[keyName]
+	if reason then
+		return true, reason
+	end
+	return false, nil
+end
+
+local function firstToken(command: string): string
+	local match = string.match(command, "^%s*(%S+)")
+	return match and string.lower(match) or ""
+end
+
+local function validCommand(command: string): boolean
+	if type(ModMenu.Commands) ~= "table" then
+		return true -- registry not loaded yet (restore happens later)
+	end
+	return ModMenu.Commands.resolve(firstToken(command)) ~= nil
+end
+
+local function persist()
+	if ModMenu.Config and type(ModMenu.Config.save) == "function" then
+		pcall(ModMenu.Config.save)
+	end
+end
+
+local function alsoBoundTo(key: string, command: string): string?
+	local commandText = string.lower((string.gsub(command, "^%s+", "")))
+	for otherKey, otherCommand in State.keybinds do
+		if otherKey ~= key and string.lower((string.gsub(otherCommand, "^%s+", ""))) == commandText then
+			return otherKey
+		end
+	end
+	return nil
+end
+
+-- Bind `key` to `command`. Replaces an existing binding on the same key and
+-- reports it. Returns (ok, message).
+function Keybinds.bind(key: string, command: string, opts: any?): (boolean, string)
+	local options = opts or {}
+	local normalized = Keybinds.normalizeKey(key)
+	if not normalized then
+		return false, string.format("Unknown key: %s", tostring(key))
+	end
+	local reserved, reason = Keybinds.isReserved(normalized)
+	if reserved then
+		return false, string.format("%s is reserved (%s)", normalized, reason or "menu key")
+	end
+	local trimmed = string.match(command or "", "^%s*(.-)%s*$") or ""
+	if trimmed == "" then
+		return false, "No command given. Usage: bind <key> <command>"
+	end
+	if #trimmed > 200 then
+		return false, "Command is too long (max 200 characters)"
+	end
+	if not validCommand(trimmed) then
+		return false, string.format("Unknown command: %s", firstToken(trimmed))
+	end
+
+	local previous = State.keybinds[normalized]
+	if previous == nil then
+		local count = 0
+		for _ in State.keybinds do
+			count += 1
+		end
+		if count >= Keybinds.MAX then
+			return false, string.format("Too many keybinds (max %d)", Keybinds.MAX)
+		end
+	end
+
+	State.keybinds[normalized] = trimmed
+	if options.save ~= false then
+		persist()
+	end
+	if previous and previous ~= trimmed then
+		return true, string.format("%s rebound: %s -> %s", normalized, previous, trimmed)
+	end
+	local duplicate = alsoBoundTo(normalized, trimmed)
+	if duplicate then
+		return true, string.format("%s -> %s (also bound to %s)", normalized, trimmed, duplicate)
+	end
+	return true, string.format("%s -> %s", normalized, trimmed)
+end
+
+function Keybinds.unbind(key: string, opts: any?): (boolean, string)
+	local options = opts or {}
+	local normalized = Keybinds.normalizeKey(key)
+	if not normalized then
+		return false, string.format("Unknown key: %s", tostring(key))
+	end
+	local previous = State.keybinds[normalized]
+	if not previous then
+		return false, string.format("%s is not bound", normalized)
+	end
+	State.keybinds[normalized] = nil
+	if options.save ~= false then
+		persist()
+	end
+	return true, string.format("Unbound %s (%s)", normalized, previous)
+end
+
+function Keybinds.list(): { any }
+	local keys: { string } = {}
+	for key in State.keybinds do
+		table.insert(keys, key)
+	end
+	table.sort(keys)
+	local out: { any } = {}
+	for _, key in keys do
+		table.insert(out, { key = key, command = State.keybinds[key] })
+	end
+	return out
+end
+
+function Keybinds.format(): string
+	local entries = Keybinds.list()
+	if #entries == 0 then
+		return "No keybinds. Use: bind <key> <command>"
+	end
+	local lines: { string } = { string.format("%d keybind(s):", #entries) }
+	for _, entry in entries do
+		table.insert(lines, string.format("  %s -> %s", entry.key, entry.command))
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Run the command bound to a key (case-insensitive). Safe to call directly.
+function Keybinds.dispatch(keyName: string): (boolean, string)
+	local normalized = Keybinds.normalizeKey(keyName)
+	if not normalized then
+		return false, string.format("Unknown key: %s", tostring(keyName))
+	end
+	local command = State.keybinds[normalized]
+	if not command then
+		return false, string.format("%s is not bound", normalized)
+	end
+	if type(ModMenu.Commands) ~= "table" then
+		return false, "Command registry is not loaded"
+	end
+	return ModMenu.Commands.run(command, { record = false })
+end
+
+-- Drop entries that no longer name a real key/command (after a rename or a
+-- config edited by hand). Called once after every command is registered.
+-- Normalising can map several stored keys onto one ("f"/"F", "ctrl"/"LeftControl"):
+-- the canonical spelling wins, otherwise the lexicographically first key wins,
+-- and the loser is dropped with a warning instead of silently overwriting it.
+function Keybinds.restore(): number
+	local remove: { string } = {}
+	local groups: { [string]: { { key: string, command: string } } } = {}
+	for key, command in State.keybinds do
+		local normalized = Keybinds.normalizeKey(key)
+		local reserved = normalized ~= nil and Keybinds.isReserved(normalized)
+		if not normalized or reserved or not validCommand(command) then
+			table.insert(remove, key)
+		else
+			local group = groups[normalized]
+			if not group then
+				group = {}
+				groups[normalized] = group
+			end
+			table.insert(group, { key = key, command = command })
+		end
+	end
+
+	local removed = #remove
+	for _, key in remove do
+		State.keybinds[key] = nil
+	end
+
+	local renamed = 0
+	for normalized, entries in groups do
+		table.sort(entries, function(a, b)
+			-- Exact canonical spelling first, then alphabetical for stability.
+			if (a.key == normalized) ~= (b.key == normalized) then
+				return a.key == normalized
+			end
+			return a.key < b.key
+		end)
+		local winner = entries[1]
+		for index = 2, #entries do
+			removed += 1
+			warn(string.format(
+				"[ModMenu] keybinds: %q collides with %q after normalising to %s; dropped",
+				entries[index].key,
+				winner.key,
+				normalized
+			))
+		end
+		-- Clear every spelling in this group, then write the single winner.
+		for _, entry in entries do
+			State.keybinds[entry.key] = nil
+		end
+		if winner.key ~= normalized then
+			renamed += 1
+		end
+		State.keybinds[normalized] = winner.command
+	end
+
+	if removed > 0 then
+		warn(string.format("[ModMenu] keybinds: dropped %d invalid or colliding binding(s)", removed))
+	end
+	if removed > 0 or renamed > 0 then
+		persist()
+	end
+	return removed
+end
+
+-- Attach the global input listener. Re-running the menu starts by dropping the
+-- previous listener (State.clearConnections) so keys never fire twice.
+function Keybinds.start()
+	local services = ModMenu.Services
+	local UIS = services and services.UserInputService
+	if not UIS then
+		return false
+	end
+	ModMenu.State.clearConnections("keybinds")
+	local connection = UIS.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+		if gameProcessed then
+			return
+		end
+		if UIS:GetFocusedTextBox() then
+			return
+		end
+		if ModMenu.Palette and ModMenu.Palette.Open then
+			return
+		end
+		local keyCode = input.KeyCode
+		if not keyCode or keyCode == Enum.KeyCode.Unknown then
+			return
+		end
+		local command = State.keybinds[keyCode.Name]
+		if not command then
+			return
+		end
+		-- Keys the menu owns (open key, Escape/Tab/Enter) must never dispatch.
+		if Keybinds.isReserved(keyCode.Name) then
+			return
+		end
+		local ok, output = Keybinds.dispatch(keyCode.Name)
+		if not ok and type(ModMenu.Notify) == "function" then
+			pcall(ModMenu.Notify, "Keybind", string.format("%s: %s", keyCode.Name, tostring(output)), 4)
+		end
+	end)
+	table.insert(ModMenu.State.getConnections("keybinds"), connection)
+	return true
+end
+end
 
 -- ===== src\ui\theme.lua =====
+do
 --!strict
 -- ui/theme.luau
 -- Sakura palette: deep plum-charcoal surfaces under cherry-blossom pink.
@@ -799,8 +3271,10 @@ end
 ModMenu.Theme.accent = function()
 	return ModMenu.State.settings.accent
 end
+end
 
 -- ===== src\ui\components.lua =====
+do
 --!strict
 -- ui/components.luau
 local S = ModMenu.Services
@@ -831,8 +3305,9 @@ local function button(parent: Instance, text: string, callback: (() -> ())?): Te
 end
 
 -- Switch-style toggle: rounded track + animated knob that slides and tints
--- the track to the accent colour when on. All state changes funnel through
--- refresh() so the saved-config syncers stay visually in sync.
+-- the track to the accent colour when on. State and feature dispatch live in
+-- ModMenu.Actions; this widget only renders and forwards clicks, so duplicate
+-- controls (Home + Visual "Fullbright") stay in sync.
 local function toggle(parent: Instance, id: string, label: string, initial: boolean?, apply: ((boolean) -> ())?): Frame
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, -8, 0, 30)
@@ -850,8 +3325,9 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	lbl.Parent = row
 	Theme.textStroke(lbl, 0.65)
 
-	local savedToggle = ModMenu.State.toggles[id]
-	local state = if savedToggle ~= nil then savedToggle else (initial or false)
+	-- Reads saved config, falls back to `initial`, and registers the feature
+	-- callback without running it (init.luau re-applies saved ON toggles once).
+	local state = ModMenu.Actions.registerToggle(id, apply, initial)
 
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(0, 44, 0, 24)
@@ -889,17 +3365,13 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	end
 	refresh()
 
-	-- Keep every toggle registered under the same id (e.g. the Home and Visual
-	-- "Fullbright" switches) visually in sync.
-	ModMenu.UI.toggleSync[id] = ModMenu.UI.toggleSync[id] or {}
-	local syncers = ModMenu.UI.toggleSync[id]
-	local selfSyncer = function(newState: boolean)
+	-- Actions fans every change out to each widget registered for this id.
+	ModMenu.Actions.addToggleSync(id, function(newState: boolean)
 		if newState ~= state then
 			state = newState
 			refresh()
 		end
-	end
-	table.insert(syncers, selfSyncer)
+	end)
 
 	-- Hover tint only while off; refresh() owns the colour when on.
 	btn.MouseEnter:Connect(function()
@@ -914,44 +3386,8 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	end)
 
 	btn.Activated:Connect(function()
-		state = not state
-		ModMenu.State.toggles[id] = state
-		refresh()
-		for _, sync in syncers do
-			sync(state)
-		end
-		if apply then
-			pcall(apply, state)
-		end
-		pcall(ModMenu.Config.save)
+		ModMenu.Actions.setToggle(id, not ModMenu.Actions.getToggle(id))
 	end)
-
-	ModMenu.State.toggles[id] = state
-	-- Do NOT run the feature at construction. init.luau builds every widget on
-	-- every tab during load, so calling apply() here fired every default/saved
-	-- value before the menu was even opened (gravity, FOV, clock time, camera
-	-- target, Dex "closed", ...). Register the callback instead; init.luau
-	-- re-applies only the toggles the user actually saved as ON.
-	if apply then
-		local list = ModMenu.UI.toggleApply[id]
-		if not list then
-			list = {}
-			ModMenu.UI.toggleApply[id] = list
-		end
-		-- The same id can appear on two panels (Home + Visual "Fullbright").
-		-- Registering the identical callback twice would apply the feature
-		-- twice on every reset/restore, so keep only one copy of it.
-		local already = false
-		for _, existing in list do
-			if existing == apply then
-				already = true
-				break
-			end
-		end
-		if not already then
-			table.insert(list, apply)
-		end
-	end
 
 	return row
 end
@@ -1018,8 +3454,7 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 	Theme.stroke(thumb, ModMenu.Theme.accent(), 1.5)
 	thumb.Parent = bar
 
-	local savedNumber = ModMenu.State.numbers[id]
-	local value = if savedNumber ~= nil then savedNumber else (initial or min)
+	local value = ModMenu.Actions.registerNumber(id, apply, min, max, initial)
 	local dragInput: InputObject? = nil
 	local dragging = false
 	local range = max - min
@@ -1029,9 +3464,9 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 		return string.format("%g", v)
 	end
 
+	-- Render-only: Actions owns State.numbers/touched and calls feature code.
 	local function render(v: number)
 		value = math.clamp(v, min, max)
-		ModMenu.State.numbers[id] = value
 		local pct = if range > 0 then (value - min) / range else 0
 		fill.Size = UDim2.new(pct, 0, 1, 0)
 		fill.BackgroundColor3 = ModMenu.Theme.accent()
@@ -1041,10 +3476,12 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 	end
 
 	local function setValue(v: number)
-		render(v)
-		ModMenu.State.touched[id] = true
-		if apply then pcall(apply, value) end
+		ModMenu.Actions.setNumber(id, v, { save = false })
 	end
+
+	ModMenu.Actions.addNumberSync(id, function(v: number)
+		render(v)
+	end)
 
 	local function updateFromPointer(x: number)
 		local width = track.AbsoluteSize.X
@@ -1091,14 +3528,12 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 
 	-- Show the stored/default value without running the feature on load.
 	render(value)
-	-- Register the callback so init.luau can re-apply sliders the user has
-	-- previously touched (respawn / restore), without firing on load otherwise.
-	if apply then
-		ModMenu.UI.numberApply[id] = ModMenu.UI.numberApply[id] or {}
-		table.insert(ModMenu.UI.numberApply[id], apply)
-	end
+	-- Number calls the user makes later are re-applied by Actions.applySavedNumbers
+	-- (respawn / restore); untouched defaults are never forced on the game.
 	-- Let callers update the UI value without marking it "touched" or firing apply.
+	-- State is updated too so the next save does not resurrect the old value.
 	ModMenu.UI.sliderSet[id] = function(v: number)
+		ModMenu.State.numbers[id] = v
 		render(v)
 	end
 	return row
@@ -1166,8 +3601,7 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 	btn.Parent = row
 	Theme.hover(btn)
 
-	local savedString = ModMenu.State.strings[id]
-	local selected = if savedString ~= nil then savedString else (initial or items[1] or "")
+	local selected = ModMenu.Actions.registerString(id, apply, items, initial)
 	btn.Text = selected
 	local open = false
 	local list = Instance.new("ScrollingFrame")
@@ -1214,6 +3648,7 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 
 	local function buildItems(newItems: { string })
 		items = newItems
+		ModMenu.Actions.updateChoices(id, items)
 		for _, child in list:GetChildren() do
 			if child:IsA("TextButton") then
 				child:Destroy()
@@ -1241,17 +3676,26 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 				Theme.tween(b, nil, { BackgroundColor3 = Theme.surface })
 			end)
 			b.Activated:Connect(function()
-				selected = item
-				btn.Text = selected
 				setOpen(false)
-				ModMenu.State.strings[id] = selected
-				if apply then pcall(apply, selected) end
-				pcall(ModMenu.Config.save)
+				ModMenu.Actions.setString(id, item)
 			end)
 		end
 		if open then placeList() end
 	end
 	buildItems(items)
+
+	-- Actions fans selection changes out to this widget (and any other control
+	-- registered under the same id) without re-running the feature twice.
+	ModMenu.Actions.addStringSync(id, function(value: string)
+		selected = value
+		btn.Text = value
+		for _, child in list:GetChildren() do
+			if child:IsA("TextButton") then
+				child.TextColor3 = if child.Text == value then ModMenu.Theme.accent() else Theme.text
+			end
+		end
+	end)
+
 	-- Let callers repopulate the options (e.g. as players join/leave).
 	ModMenu.UI.dropdowns[id] = { refresh = buildItems }
 	-- Let callers update the shown selection without firing apply (config wipe).
@@ -1268,18 +3712,15 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 	end)
 	table.insert(ModMenu.UI.dropdownLists, function() setOpen(false) end)
 
-	ModMenu.State.strings[id] = selected
 	-- Do not run apply() at construction: a dropdown's default item was switching
 	-- the camera to the first player and firing a player-info notification on load.
 	return row
 end
 
 ModMenu.UI = ModMenu.UI or {}
--- Reset per-run registries. Do NOT `or`-keep these: on a re-execute the old
--- closures would otherwise linger and fire against destroyed widgets/features.
-ModMenu.UI.toggleSync = {}
-ModMenu.UI.toggleApply = {}
-ModMenu.UI.numberApply = {}
+-- Toggle/number registries are owned by ModMenu.Actions and mirrored onto UI.*
+-- at Actions load; they are deliberately not reset here or the mirror would be
+-- overwritten with a fresh table.
 ModMenu.UI.dropdowns = {}
 ModMenu.UI.dropdownLists = {}
 -- Live widget setters, so callers can push values back into the UI (e.g. Reset
@@ -1300,8 +3741,10 @@ ModMenu.UI.Components = {
 	section = section,
 	dropdown = dropdown,
 }
+end
 
 -- ===== src\ui\menu.lua =====
+do
 --!strict
 -- ui/menu.luau
 local S = ModMenu.Services
@@ -1365,24 +3808,17 @@ local function ensureLocalBackgroundFile(): string?
 end
 
 -- Returns (content id or nil, source tag "custom" | "rbxassetid" | "none").
-local function resolveBackgroundImage(): (string?, string)
+-- Must not touch the network: first UI construction runs on the main thread,
+-- and a blocking HttpGet there froze the menu for seconds on slow machines.
+local function resolveExistingBackground(): (string?, string)
 	local custom = getcustomasset or getsynasset
 	if custom then
-		-- Try existing local files first without blocking on network
 		for _, file in BACKGROUND_FILES do
 			if not readfile or hasValidPngFile(file) then
 				local ok, cid = pcall(custom, file)
 				if ok and type(cid) == "string" and cid ~= "" then
 					return cid, "custom"
 				end
-			end
-		end
-		-- Download if missing and try again
-		local downloaded = ensureLocalBackgroundFile()
-		if downloaded then
-			local ok, cid = pcall(custom, downloaded)
-			if ok and type(cid) == "string" and cid ~= "" then
-				return cid, "custom"
 			end
 		end
 	end
@@ -1397,15 +3833,41 @@ end
 -- properties must never be set on their result.
 local function destroyExistingGui()
 	local containers = {}
+	local seen = {}
+	local function addContainer(holder: any)
+		if typeof(holder) == "Instance" and not seen[holder] then
+			seen[holder] = true
+			table.insert(containers, holder)
+		end
+	end
+
+	-- gethui() can return a hidden folder that is neither CoreGui nor PlayerGui.
+	-- Skipping it is how a previous run's window survived on some executors.
+	if type(gethui) == "function" then
+		local okHidden, hidden = pcall(gethui)
+		if okHidden then
+			addContainer(hidden)
+		end
+	end
 	local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
-	if okCore and coreGui then table.insert(containers, coreGui) end
+	if okCore then
+		addContainer(coreGui)
+	end
 	local lp = ModMenu.Services.Players.LocalPlayer
 	local pg = lp and lp:FindFirstChild("PlayerGui")
-	if pg then table.insert(containers, pg) end
+	if pg then
+		addContainer(pg)
+	end
+	-- A previous run's global reference may still point at a live window.
+	local previous = ModMenu.Menu
+	if typeof(previous) == "table" and typeof(previous.ScreenGui) == "Instance" and previous.ScreenGui.Name == "ModMenu" then
+		pcall(function() previous.ScreenGui:Destroy() end)
+	end
+
 	for _, holder in containers do
-		for _, d in holder:GetDescendants() do
-			if d:IsA("ScreenGui") and d.Name == "ModMenu" then
-				pcall(function() d:Destroy() end)
+		for _, descendant in holder:GetDescendants() do
+			if descendant:IsA("ScreenGui") and descendant.Name == "ModMenu" then
+				pcall(function() descendant:Destroy() end)
 			end
 		end
 	end
@@ -1526,8 +3988,9 @@ backgroundImage.Visible = false
 backgroundImage.Parent = root
 ModMenu.Menu.BackgroundImage = backgroundImage
 
-local imageId, imageSource = resolveBackgroundImage()
+local imageId, imageSource = resolveExistingBackground()
 local hasImage = imageId ~= nil
+local backgroundToken = 0
 
 local function applyBackground()
 	local on = hasImage and ModMenu.State.toggles["settings.backgroundImage"] ~= false
@@ -1542,6 +4005,7 @@ if hasImage then
 	backgroundImage.Image = imageId
 	if imageSource == "rbxassetid" then
 		-- Uploaded decals may never load on some executors; fall back to solid.
+		local token = backgroundToken
 		task.spawn(function()
 			for _ = 1, 8 do
 				local ok, isLoaded = pcall(function()
@@ -1550,6 +4014,7 @@ if hasImage then
 				if not ok then return end -- member missing: leave the image alone
 				if isLoaded then return end
 				task.wait(1)
+				if token ~= backgroundToken then return end -- local background took over
 			end
 			hasImage = false
 			applyBackground()
@@ -1557,6 +4022,30 @@ if hasImage then
 		end)
 	end
 end
+
+-- Fetch/write the local background off the construction path. The visible UI
+-- is already built; when the download finishes we swap the Image in place and
+-- re-run applyBackground(). No network call blocks first paint.
+task.spawn(function()
+	local custom = getcustomasset or getsynasset
+	if not custom or hasValidPngFile(BACKGROUND_FILES[1]) then
+		return
+	end
+	local localFile = ensureLocalBackgroundFile()
+	if not localFile then
+		return
+	end
+	if not ModMenu.Menu.ScreenGui or ModMenu.Menu.ScreenGui.Parent == nil then
+		return
+	end
+	local ok, cid = pcall(custom, localFile)
+	if ok and type(cid) == "string" and cid ~= "" then
+		backgroundToken += 1
+		backgroundImage.Image = cid
+		hasImage = true
+		applyBackground()
+	end
+end)
 applyBackground()
 
 local function applyZOrder()
@@ -1614,6 +4103,17 @@ end
 
 local closeBtn = titleButton(-28, "✕", 12, Theme.danger)
 local minBtn = titleButton(-54, "–", 14, Theme.surface)
+-- Visible entry point for the command palette; the palette module is loaded
+-- after this file, so resolve it lazily on click.
+local paletteBtn = titleButton(-80, ">_", 11, Theme.surface)
+paletteBtn.Activated:Connect(function()
+	local palette = ModMenu.Palette
+	if palette and type(palette.toggle) == "function" then
+		palette.toggle()
+	end
+end)
+ModMenu.Menu.PaletteButton = paletteBtn
+ModMenu.Menu.TopBar = topBar
 
 local sidebar = Instance.new("ScrollingFrame")
 sidebar.Size = UDim2.new(0, 122, 1, -34)
@@ -1845,6 +4345,8 @@ floating.Activated:Connect(function() setOpen(true) end)
 
 trackConnection(S.UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end
+	-- Never toggle the menu while the user is typing (palette, chat, etc.).
+	if UserInputService:GetFocusedTextBox() then return end
 	if input.KeyCode == ModMenu.State.settings.openKey then
 		setOpen(not ModMenu.Menu.Open)
 		return
@@ -1855,8 +4357,630 @@ switchTab("home")
 setOpen(false)
 applyZOrder()
 -- UI built
+end
+
+-- ===== src\ui\palette.lua =====
+do
+--!strict
+-- ui/palette.luau
+-- Themed command palette over the existing ScreenGui.
+--
+--   * Opens with Ctrl+K (documented, ignores gameProcessed only for its own
+--     TextBox), the `>_` button in the menu title bar, or ModMenu.Palette.open().
+--   * TextBox-safe: the palette hotkey and keybinds ignore input while any
+--     other TextBox is focused; Escape always closes.
+--   * Autocomplete (Tab / Up / Down over the suggestion list), per-command
+--     description + usage, Ctrl+Up/Down history, Enter to run.
+--   * Output is rendered into a scrollable transcript; commands never evaluate
+--     Lua (see core/commands.luau).
+
+local S = ModMenu.Services
+local UIS = S.UserInputService
+local Theme = ModMenu.Theme
+local Commands = ModMenu.Commands
+
+ModMenu.Palette = ModMenu.Palette or {}
+local Palette = ModMenu.Palette
+Palette.Open = false
+Palette.Hotkey = "Ctrl+K"
+Palette.HotkeyKey = Enum.KeyCode.K
+Palette.MaxTranscriptLines = 160
+
+local gui = ModMenu.Menu and ModMenu.Menu.ScreenGui
+if not gui then
+	-- Defensive fallback: never return from the bundle chunk (dist wraps every
+	-- module in a block, so a top-level return would skip the rest of the menu).
+	warn("[ModMenu] palette: menu ScreenGui is missing; creating a fallback")
+	gui = Instance.new("ScreenGui")
+	gui.Name = "ModMenu"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 2147483647
+	pcall(function()
+		gui.Parent = game:GetService("CoreGui")
+	end)
+end
+
+local Z = 4000
+
+-- ---------------------------------------------------------------------------
+-- Layout
+-- ---------------------------------------------------------------------------
+
+local overlay = Instance.new("Frame")
+overlay.Name = "CommandPalette"
+overlay.Size = UDim2.fromScale(1, 1)
+overlay.BackgroundTransparency = 1
+overlay.BorderSizePixel = 0
+overlay.Visible = false
+overlay.ZIndex = Z
+overlay.Parent = gui
+
+local dim = Instance.new("TextButton")
+dim.Name = "Dim"
+dim.Size = UDim2.fromScale(1, 1)
+dim.BackgroundColor3 = Color3.new(0, 0, 0)
+dim.BackgroundTransparency = 0.55
+dim.BorderSizePixel = 0
+dim.Text = ""
+dim.AutoButtonColor = false
+dim.ZIndex = Z
+dim.Parent = overlay
+
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.fromOffset(560, 448)
+panel.Position = UDim2.fromScale(0.5, 0.5)
+panel.AnchorPoint = Vector2.new(0.5, 0.5)
+panel.BackgroundColor3 = Theme.background
+panel.BackgroundTransparency = 0.02
+panel.BorderSizePixel = 0
+panel.ZIndex = Z + 1
+-- Sink clicks over the panel so the outside-click dim button behind it does
+-- not close the palette when the user clicks the transcript/suggestions.
+panel.Active = true
+panel.Parent = overlay
+Theme.corner(panel, 12)
+Theme.gradient(panel)
+Theme.stroke(panel, Theme.accent(), 1.5)
+
+local panelScale = Instance.new("UIScale")
+panelScale.Scale = 1
+panelScale.Parent = panel
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -80, 0, 30)
+title.Position = UDim2.new(0, 14, 0, 6)
+title.BackgroundTransparency = 1
+title.Text = "✿  COMMAND PALETTE"
+title.TextColor3 = Theme.text
+title.Font = Theme.font
+title.TextSize = Theme.titleText
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.ZIndex = Z + 2
+title.Parent = panel
+Theme.textStroke(title, 0.6)
+
+local close = Instance.new("TextButton")
+close.Size = UDim2.new(0, 22, 0, 22)
+close.Position = UDim2.new(1, -30, 0, 8)
+close.BackgroundColor3 = Theme.danger
+close.Text = "✕"
+close.TextColor3 = Theme.text
+close.Font = Theme.font
+close.TextSize = 12
+close.BorderSizePixel = 0
+close.AutoButtonColor = false
+close.ZIndex = Z + 2
+close.Parent = panel
+Theme.corner(close, 11)
+Theme.hover(close, Theme.danger, Color3.fromRGB(255, 130, 150), Theme.surfaceDown)
+
+local hint = Instance.new("TextLabel")
+hint.Size = UDim2.new(1, -28, 0, 16)
+hint.Position = UDim2.new(0, 14, 1, -20)
+hint.BackgroundTransparency = 1
+hint.Text = "Enter run  ·  Tab complete  ·  Ctrl+Up/Down history  ·  Esc close"
+hint.TextColor3 = Theme.textDisabled
+hint.Font = Theme.font
+hint.TextSize = 11
+hint.TextXAlignment = Enum.TextXAlignment.Left
+hint.ZIndex = Z + 2
+hint.Parent = panel
+
+local inputFrame = Instance.new("Frame")
+inputFrame.Size = UDim2.new(1, -28, 0, 38)
+inputFrame.Position = UDim2.new(0, 14, 0, 38)
+inputFrame.BackgroundColor3 = Theme.surface
+inputFrame.BorderSizePixel = 0
+inputFrame.ZIndex = Z + 2
+inputFrame.Parent = panel
+Theme.corner(inputFrame, 8)
+Theme.gradient(inputFrame)
+Theme.stroke(inputFrame, nil, 1)
+
+local inputBox = Instance.new("TextBox")
+inputBox.Name = "Input"
+inputBox.Size = UDim2.new(1, -16, 1, 0)
+inputBox.Position = UDim2.new(0, 8, 0, 0)
+inputBox.BackgroundTransparency = 1
+inputBox.Text = ""
+inputBox.PlaceholderText = "Type a command (help, cmds, fly, tp <player>, bind <key> <cmd>...)"
+inputBox.PlaceholderColor3 = Theme.textDisabled
+inputBox.TextColor3 = Theme.text
+inputBox.Font = Theme.font
+inputBox.TextSize = 15
+inputBox.TextXAlignment = Enum.TextXAlignment.Left
+inputBox.ClearTextOnFocus = false
+inputBox.MultiLine = false
+inputBox.ZIndex = Z + 3
+inputBox.Parent = inputFrame
+Theme.textStroke(inputBox, 0.6)
+
+local suggestionFrame = Instance.new("ScrollingFrame")
+suggestionFrame.Size = UDim2.new(1, -28, 0, 120)
+suggestionFrame.Position = UDim2.new(0, 14, 0, 82)
+suggestionFrame.BackgroundColor3 = Theme.panel
+suggestionFrame.BackgroundTransparency = 0.35
+suggestionFrame.BorderSizePixel = 0
+suggestionFrame.ScrollBarThickness = 3
+suggestionFrame.ScrollBarImageTransparency = 0.5
+suggestionFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+suggestionFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+suggestionFrame.ZIndex = Z + 2
+suggestionFrame.Parent = panel
+Theme.corner(suggestionFrame, 8)
+Theme.stroke(suggestionFrame, nil, 1)
+local suggestionLayout = Instance.new("UIListLayout")
+suggestionLayout.Padding = UDim.new(0, 1)
+suggestionLayout.SortOrder = Enum.SortOrder.LayoutOrder
+suggestionLayout.Parent = suggestionFrame
+
+local desc = Instance.new("TextLabel")
+desc.Size = UDim2.new(1, -28, 0, 24)
+desc.Position = UDim2.new(0, 14, 0, 208)
+desc.BackgroundTransparency = 1
+desc.Text = ""
+desc.TextColor3 = Theme.textSecondary
+desc.Font = Theme.font
+desc.TextSize = 12
+desc.TextXAlignment = Enum.TextXAlignment.Left
+desc.TextTruncate = Enum.TextTruncate.AtEnd
+desc.ZIndex = Z + 2
+desc.Parent = panel
+
+local transcript = Instance.new("ScrollingFrame")
+transcript.Name = "Transcript"
+transcript.Size = UDim2.new(1, -28, 1, -266)
+transcript.Position = UDim2.new(0, 14, 0, 236)
+transcript.BackgroundColor3 = Theme.panel
+transcript.BackgroundTransparency = 0.35
+transcript.BorderSizePixel = 0
+transcript.ScrollBarThickness = 4
+transcript.ScrollBarImageTransparency = 0.45
+transcript.CanvasSize = UDim2.new(0, 0, 0, 0)
+transcript.AutomaticCanvasSize = Enum.AutomaticSize.Y
+transcript.ZIndex = Z + 2
+transcript.Parent = panel
+Theme.corner(transcript, 8)
+Theme.stroke(transcript, nil, 1)
+local transcriptPadding = Instance.new("UIPadding")
+transcriptPadding.PaddingTop = UDim.new(0, 6)
+transcriptPadding.PaddingLeft = UDim.new(0, 8)
+transcriptPadding.PaddingRight = UDim.new(0, 8)
+transcriptPadding.PaddingBottom = UDim.new(0, 6)
+transcriptPadding.Parent = transcript
+local transcriptLayout = Instance.new("UIListLayout")
+transcriptLayout.Padding = UDim.new(0, 2)
+transcriptLayout.SortOrder = Enum.SortOrder.LayoutOrder
+transcriptLayout.Parent = transcript
+
+-- ---------------------------------------------------------------------------
+-- Transcript
+-- ---------------------------------------------------------------------------
+
+local transcriptCount = 0
+local transcriptSerial = 0
+
+local function scrollTranscriptToBottom()
+	transcript.CanvasPosition = Vector2.new(0, 1e6)
+end
+
+local function appendLine(text: string, color: Color3)
+	if transcriptCount >= Palette.MaxTranscriptLines then
+		for _, child in transcript:GetChildren() do
+			if child:IsA("TextLabel") then
+				child:Destroy()
+				transcriptCount -= 1
+				break
+			end
+		end
+	end
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 0, 0)
+	label.AutomaticSize = Enum.AutomaticSize.Y
+	label.LayoutOrder = transcriptSerial
+	transcriptSerial += 1
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextWrapped = true
+	label.TextColor3 = color
+	label.Font = Theme.font
+	label.TextSize = 13
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextYAlignment = Enum.TextYAlignment.Top
+	label.ZIndex = Z + 3
+	label.Parent = transcript
+	transcriptCount += 1
+	task.defer(scrollTranscriptToBottom)
+end
+
+local function append(text: string, kind: string?)
+	if text == nil or text == "" then
+		return
+	end
+	local color = Theme.textSecondary
+	if kind == "error" then
+		color = Theme.dangerText
+	elseif kind == "input" then
+		color = Theme.accent()
+	elseif kind == "ok" then
+		color = Theme.successText
+	end
+	for line in string.gmatch(text .. "\n", "(.-)\n") do
+		appendLine(line, color)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Suggestions / descriptions
+-- ---------------------------------------------------------------------------
+
+local suggestions: { any } = {}
+local suggestionRows: { TextButton } = {}
+local selectedSuggestion = 1
+local historyIndex = 0
+local historyDraft = ""
+
+local function currentQuery(): string
+	local query = string.match(inputBox.Text, "^%s*([^%s]*)") or ""
+	local first = string.sub(query, 1, 1)
+	if first == "/" or first == ">" then
+		return string.sub(query, 2)
+	end
+	return query
+end
+
+local function strippedInput(): string
+	local text = Commands.trim(inputBox.Text)
+	local first = string.sub(text, 1, 1)
+	if first == "/" or first == ">" then
+		text = Commands.trim(string.sub(text, 2))
+	end
+	return text
+end
+
+local function refreshHighlight()
+	for index, row in suggestionRows do
+		row.BackgroundColor3 = if index == selectedSuggestion then Theme.surfaceHover else Theme.surface
+	end
+	local entry = suggestions[selectedSuggestion]
+	if entry then
+		local def = entry.def
+		desc.Text = def.usage .. (def.description ~= "" and "  ·  " .. def.description or "")
+	end
+end
+
+local function buildSuggestionRows()
+	for _, row in suggestionRows do
+		row:Destroy()
+	end
+	table.clear(suggestionRows)
+	for index, entry in suggestions do
+		local def = entry.def
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 23)
+		row.LayoutOrder = index
+		row.BackgroundColor3 = if index == selectedSuggestion then Theme.surfaceHover else Theme.surface
+		row.Text = ""
+		row.AutoButtonColor = false
+		row.BorderSizePixel = 0
+		row.ZIndex = Z + 3
+		row.Parent = suggestionFrame
+
+		local nameLabel = Instance.new("TextLabel")
+		nameLabel.Size = UDim2.new(0, 170, 1, 0)
+		nameLabel.Position = UDim2.new(0, 8, 0, 0)
+		nameLabel.BackgroundTransparency = 1
+		nameLabel.Text = def.name
+		nameLabel.TextColor3 = Theme.text
+		nameLabel.Font = Theme.font
+		nameLabel.TextSize = 13
+		nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+		nameLabel.ZIndex = Z + 4
+		nameLabel.Parent = row
+
+		local aliasText = if #def.aliases > 0 then table.concat(def.aliases, ", ") else ""
+		local infoLabel = Instance.new("TextLabel")
+		infoLabel.Size = UDim2.new(1, -190, 1, 0)
+		infoLabel.Position = UDim2.new(0, 182, 0, 0)
+		infoLabel.BackgroundTransparency = 1
+		infoLabel.Text = if aliasText ~= "" then aliasText .. "  ·  " .. def.description else def.description
+		infoLabel.TextColor3 = Theme.textDisabled
+		infoLabel.Font = Theme.font
+		infoLabel.TextSize = 11
+		infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+		infoLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		infoLabel.ZIndex = Z + 4
+		infoLabel.Parent = row
+
+		row.MouseEnter:Connect(function()
+			row.BackgroundColor3 = Theme.surfaceHover
+		end)
+		row.MouseLeave:Connect(function()
+			if suggestionRows[selectedSuggestion] ~= row then
+				row.BackgroundColor3 = Theme.surface
+			end
+		end)
+		row.Activated:Connect(function()
+			selectedSuggestion = index
+			Palette.completeSelected()
+		end)
+		table.insert(suggestionRows, row)
+	end
+end
+
+local function refreshSuggestions()
+	local text = strippedInput()
+	local first = currentQuery()
+	local hasArguments = string.find(text, "%s") ~= nil
+	local limit = 6
+
+	if hasArguments then
+		suggestions = {}
+	elseif first == "" then
+		-- Empty box: show a short starting list rather than nothing.
+		suggestions = Commands.suggest("", limit)
+	else
+		suggestions = Commands.suggest(first, limit)
+	end
+	selectedSuggestion = math.clamp(selectedSuggestion, 1, math.max(#suggestions, 1))
+	buildSuggestionRows()
+
+	local def = first ~= "" and Commands.resolve(first) or nil
+	if def then
+		desc.Text = def.usage .. (def.description ~= "" and "  ·  " .. def.description or "")
+	elseif string.find(text, "%s") then
+		desc.Text = "Press Enter to run."
+	else
+		desc.Text = "Type a command. Try 'help', 'cmds' or 'bind <key> <command>'."
+	end
+end
+
+function Palette.completeSelected()
+	local entry = suggestions[selectedSuggestion]
+	if not entry then
+		return
+	end
+	local def = entry.def
+	local needsArgument = #(def.args or {}) > 0 or def.allowExtra
+	inputBox.Text = def.name .. (needsArgument and " " or "")
+	inputBox.CursorPosition = -1
+	refreshSuggestions()
+	task.defer(function()
+		if Palette.Open and inputBox.Parent then
+			inputBox:CaptureFocus()
+		end
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Execution / open-close
+-- ---------------------------------------------------------------------------
+
+function Palette.run(text: string)
+	if not text or Commands.trim(text) == "" then
+		return
+	end
+	append("> " .. text, "input")
+	local ok, output = Commands.run(text)
+	if output ~= "" then
+		append(output, ok and "ok" or "error")
+	end
+	inputBox.Text = ""
+	historyIndex = 0
+	refreshSuggestions()
+end
+
+local function setOpen(value: boolean)
+	if Palette.Open == value then
+		return
+	end
+	Palette.Open = value
+	if value then
+		overlay.Visible = true
+		if ModMenu.UI and ModMenu.UI.hideDropdowns then
+			ModMenu.UI.hideDropdowns()
+		end
+		-- Fit small/mobile viewports instead of letting the panel clip.
+		local targetScale = 1
+		local camera = ModMenu.Services.Workspace.CurrentCamera
+		local viewport = camera and camera.ViewportSize
+		if typeof(viewport) == "Vector2" and viewport.X > 0 and viewport.Y > 0 then
+			targetScale = math.clamp(math.min((viewport.X - 32) / 560, (viewport.Y - 32) / 448), 0.55, 1)
+		end
+		panelScale.Scale = targetScale * 0.96
+		Theme.tween(panelScale, Theme.tweenPop, { Scale = targetScale })
+		selectedSuggestion = 1
+		historyIndex = 0
+		refreshSuggestions()
+		task.defer(function()
+			if Palette.Open and inputBox.Parent then
+				inputBox:CaptureFocus()
+			end
+		end)
+	else
+		if inputBox:IsFocused() then
+			inputBox:ReleaseFocus()
+		end
+		overlay.Visible = false
+	end
+end
+
+function Palette.setOpen(value: boolean)
+	setOpen(value)
+end
+
+function Palette.open()
+	setOpen(true)
+end
+
+function Palette.close()
+	setOpen(false)
+end
+
+function Palette.toggle()
+	setOpen(not Palette.Open)
+end
+
+function Palette.isOpen(): boolean
+	return Palette.Open
+end
+
+-- Open the palette and immediately run a command (used by Settings buttons).
+function Palette.runCommand(text: string)
+	setOpen(true)
+	Palette.run(text)
+end
+
+-- Open with text prefilled but not executed.
+function Palette.openWith(text: string)
+	setOpen(true)
+	inputBox.Text = text
+	historyIndex = 0
+	refreshSuggestions()
+	inputBox.CursorPosition = -1
+	task.defer(function()
+		if Palette.Open and inputBox.Parent then
+			inputBox:CaptureFocus()
+		end
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- History
+-- ---------------------------------------------------------------------------
+
+local function historyStep(delta: number)
+	local entries = Commands.history
+	if #entries == 0 then
+		return
+	end
+	if historyIndex == 0 and delta > 0 then
+		historyDraft = inputBox.Text
+	end
+	historyIndex = math.clamp(historyIndex + delta, 0, #entries)
+	inputBox.Text = if historyIndex == 0 then historyDraft else entries[historyIndex]
+	inputBox.CursorPosition = -1
+	refreshSuggestions()
+end
+
+-- ---------------------------------------------------------------------------
+-- Input wiring
+-- ---------------------------------------------------------------------------
+
+inputBox:GetPropertyChangedSignal("Text"):Connect(function()
+	selectedSuggestion = 1
+	refreshSuggestions()
+end)
+
+inputBox.FocusLost:Connect(function(enterPressed: boolean)
+	if enterPressed then
+		Palette.run(inputBox.Text)
+		task.defer(function()
+			if Palette.Open and inputBox.Parent then
+				inputBox:CaptureFocus()
+			end
+		end)
+	end
+end)
+
+dim.Activated:Connect(function()
+	Palette.close()
+end)
+close.Activated:Connect(function()
+	Palette.close()
+end)
+
+ModMenu.State.clearConnections("palette")
+local connections = ModMenu.State.getConnections("palette")
+
+local function ctrlDown(): boolean
+	return UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)
+end
+
+table.insert(connections, UIS.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+	local key = input.KeyCode
+	if key == Enum.KeyCode.Unknown then
+		return
+	end
+	local focused = UIS:GetFocusedTextBox()
+	local ownFocus = focused == inputBox or (focused == nil and inputBox:IsFocused())
+
+	-- Hotkey: available from the game unless another TextBox (chat, executor
+	-- prompt) owns the keyboard. It can always close our own palette.
+	if key == Palette.HotkeyKey and ctrlDown() then
+		if focused ~= nil and focused ~= inputBox then
+			return
+		end
+		if gameProcessed and not ownFocus then
+			return
+		end
+		Palette.toggle()
+		return
+	end
+
+	if not Palette.Open then
+		return
+	end
+	if key == Enum.KeyCode.Escape then
+		Palette.close()
+		return
+	end
+	if not ownFocus then
+		return
+	end
+
+	if key == Enum.KeyCode.Tab then
+		Palette.completeSelected()
+		return
+	end
+	if key == Enum.KeyCode.Up then
+		if ctrlDown() then
+			historyStep(1)
+		else
+			selectedSuggestion = math.max(1, selectedSuggestion - 1)
+			refreshHighlight()
+		end
+	elseif key == Enum.KeyCode.Down then
+		if ctrlDown() then
+			historyStep(-1)
+		else
+			selectedSuggestion = math.min(math.max(#suggestions, 1), selectedSuggestion + 1)
+			refreshHighlight()
+		end
+	end
+end))
+
+-- Seed the transcript with a short welcome so an empty palette is not blank.
+-- Deferred so the count includes every command registered later in the bundle.
+task.defer(function()
+	append("Command palette ready. " .. tostring(#Commands.order) .. " commands registered.", "ok")
+	append("Try: cmds, help fly, fly on, tp <player>, bind F fly", nil)
+end)
+end
 
 -- ===== src\features\movement.lua =====
+do
 --!strict
 -- features/movement.luau
 local S = ModMenu.Services
@@ -1916,6 +5040,9 @@ ModMenu.Features.Movement.setJumpPower = function(value: number)
 end
 
 ModMenu.Features.Movement.setGravity = function(value: number)
+	if ModMenu.State.originalGravity == nil then
+		ModMenu.State.originalGravity = Workspace.Gravity
+	end
 	Workspace.Gravity = value
 end
 
@@ -1934,17 +5061,36 @@ end
 local FLY_SMOOTHING = 9 -- per-second lerp rate; higher = snappier
 local FLY_MOVER_NAME = "ModMenuFlyVelocity"
 local FLY_ATTACH_NAME = "ModMenuFlyAttach"
+local FLOAT_MOVER_NAME = "ModMenuFloat"
 
--- Destroy any mover/attachment left on a root part (idempotent).
-local function destroyFlyMover(r: BasePart?)
+-- Destroy every mover/attachment we own (idempotent). Iterating all children
+-- matters: a previous double-enable could leave several same-named movers, and
+-- a single FindFirstChild would strand the rest forever.
+local function destroyOwnedNamed(r: Instance?, names: { string })
 	if not r then return end
-	local mover = r:FindFirstChild(FLY_MOVER_NAME)
-	if mover then mover:Destroy() end
-	local att = r:FindFirstChild(FLY_ATTACH_NAME)
-	if att then att:Destroy() end
+	local ok, descendants = pcall(function() return r:GetDescendants() end)
+	if not ok then return end
+	for _, child in descendants do
+		for _, name in names do
+			if child.Name == name then
+				pcall(function() child:Destroy() end)
+				break
+			end
+		end
+	end
+end
+
+local function destroyFlyMover(r: Instance?)
+	destroyOwnedNamed(r, { FLY_MOVER_NAME, FLY_ATTACH_NAME })
+end
+
+local function destroyFloatMover(r: Instance?)
+	destroyOwnedNamed(r, { FLOAT_MOVER_NAME })
 end
 
 local function makeFlyMover(r: BasePart): (any, Attachment?)
+	-- Never stack a second mover on the same root.
+	destroyFlyMover(r)
 	local ok, mover, attachment = pcall(function(): (LinearVelocity, Attachment)
 		local att = Instance.new("Attachment")
 		att.Name = FLY_ATTACH_NAME
@@ -1983,6 +5129,9 @@ ModMenu.Features.Movement.fly = function(enabled: boolean)
 		return
 	end
 
+	-- Clear anything a previous enable (or a crashed run) left on this root
+	-- before constructing exactly one mover.
+	destroyFlyMover(root())
 	local mover: any = nil
 	local attachment: Attachment? = nil
 	local r0 = root()
@@ -1998,11 +5147,15 @@ ModMenu.Features.Movement.fly = function(enabled: boolean)
 		-- The old character (with its mover + attachment) is destroyed on
 		-- respawn, so recreate them on the new root. Re-parenting a destroyed
 		-- instance errors every frame and kills Fly until it is toggled off/on.
-		if not mover or mover.Parent == nil then
+		-- A LinearVelocity whose Attachment0 died moves nothing, so validate
+		-- the attachment too instead of trusting Parent alone.
+		local attachmentValid = true
+		if mover and mover:IsA("LinearVelocity") then
+			attachmentValid = attachment ~= nil and attachment.Parent == r2
+		end
+		if not mover or mover.Parent == nil or mover.Parent ~= r2 or not attachmentValid then
 			destroyFlyMover(r2)
 			mover, attachment = makeFlyMover(r2)
-		elseif mover.Parent ~= r2 then
-			mover.Parent = r2
 		end
 		local cam = S.Workspace.CurrentCamera
 		if not cam or not mover then return end
@@ -2064,9 +5217,7 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 	local id = "movement.float"
 	ModMenu.State.clearConnections(id)
 	if not enabled then
-		local r = root()
-		local bp = r and r:FindFirstChild("ModMenuFloat")
-		if bp then bp:Destroy() end
+		destroyFloatMover(root())
 		local h = hum()
 		if h then
 			h:ChangeState(Enum.HumanoidStateType.GettingUp)
@@ -2074,14 +5225,17 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 		return
 	end
 	local function makeFloatMover(r: BasePart): BodyPosition
+		-- Idempotent: remove every same-named mover on this root first.
+		destroyFloatMover(r)
 		local bp = Instance.new("BodyPosition")
-		bp.Name = "ModMenuFloat"
+		bp.Name = FLOAT_MOVER_NAME
 		bp.MaxForce = Vector3.new(0, 1e5, 0)
 		bp.Position = r.Position
 		bp.Parent = r
 		return bp
 	end
 
+	destroyFloatMover(root())
 	local bodyPosition: BodyPosition? = nil
 	local r0 = root()
 	if r0 then bodyPosition = makeFloatMover(r0) end
@@ -2091,10 +5245,8 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 		if not r2 then return end
 		-- The BodyPosition is destroyed with the old character on respawn;
 		-- recreate it on the new root rather than re-parenting a dead instance.
-		if not bodyPosition or not bodyPosition.Parent then
+		if not bodyPosition or not bodyPosition.Parent or bodyPosition.Parent ~= r2 then
 			bodyPosition = makeFloatMover(r2)
-		elseif bodyPosition.Parent ~= r2 then
-			bodyPosition.Parent = r2
 		end
 		bodyPosition.Position = Vector3.new(r2.Position.X, bodyPosition.Position.Y, r2.Position.Z)
 	end)
@@ -2185,10 +5337,13 @@ local function setSliderValue(id: string, value: number)
 end
 
 ModMenu.Features.Movement.resetMovement = function()
-	local walk = ModMenu.State.originalWalkSpeed or 16
-	local jump = ModMenu.State.originalJumpPower or 50
-	local hip = ModMenu.State.originalHipHeight or 0
 	local h = hum()
+	-- With no snapshot, the current value IS the game's original: never force
+	-- hard-coded defaults onto a game that uses different base stats.
+	local walk = ModMenu.State.originalWalkSpeed or (h and h.WalkSpeed) or 16
+	local jump = ModMenu.State.originalJumpPower or (h and h.JumpPower) or 50
+	local hip = ModMenu.State.originalHipHeight or (h and h.HipHeight) or 0
+	local gravity = ModMenu.State.originalGravity or Workspace.Gravity
 	if h then
 		h.WalkSpeed = walk
 		h.JumpPower = jump
@@ -2202,12 +5357,51 @@ ModMenu.Features.Movement.resetMovement = function()
 	ModMenu.State.touched["player.jumppower"] = nil
 	ModMenu.State.touched["player.gravity"] = nil
 	ModMenu.State.touched["character.hipHeight"] = nil
-	ModMenu.Features.Movement.setGravity(196.2)
+	Workspace.Gravity = gravity
+	-- The snapshots were just consumed; the next change records the restored
+	-- (real game) values again instead of the menu-modified ones.
+	ModMenu.State.originalWalkSpeed = nil
+	ModMenu.State.originalJumpPower = nil
+	ModMenu.State.originalUseJumpPower = nil
+	ModMenu.State.originalHipHeight = nil
+	ModMenu.State.originalGravity = nil
 	-- Keep the sliders showing the values we just restored.
 	setSliderValue("player.walkspeed", walk)
 	setSliderValue("player.jumppower", jump)
 	setSliderValue("character.hipHeight", hip)
-	setSliderValue("player.gravity", 196.2)
+	setSliderValue("player.gravity", gravity)
+end
+
+-- Re-execution restoration: compat.luau calls this BEFORE State is replaced.
+-- Slider values are not toggles, so the toggle-off loop alone cannot undo them.
+ModMenu.Features.Movement.restoreOriginals = function()
+	local h = hum()
+	if h then
+		pcall(function()
+			if ModMenu.State.originalWalkSpeed ~= nil then
+				h.WalkSpeed = ModMenu.State.originalWalkSpeed
+			end
+			if ModMenu.State.originalJumpPower ~= nil then
+				if ModMenu.State.originalUseJumpPower ~= nil then
+					h.UseJumpPower = ModMenu.State.originalUseJumpPower
+				end
+				h.JumpPower = ModMenu.State.originalJumpPower
+			end
+			if ModMenu.State.originalHipHeight ~= nil then
+				h.HipHeight = ModMenu.State.originalHipHeight
+			end
+		end)
+	end
+	if ModMenu.State.originalGravity ~= nil then
+		pcall(function()
+			Workspace.Gravity = ModMenu.State.originalGravity
+		end)
+	end
+	ModMenu.State.originalWalkSpeed = nil
+	ModMenu.State.originalJumpPower = nil
+	ModMenu.State.originalUseJumpPower = nil
+	ModMenu.State.originalHipHeight = nil
+	ModMenu.State.originalGravity = nil
 end
 
 -- Re-apply the movement-stat sliders the user actually changed after a respawn.
@@ -2227,13 +5421,17 @@ table.insert(ModMenu.State.getConnections("movement.respawn"), S.Players.LocalPl
 		h.HipHeight = ModMenu.State.numbers["character.hipHeight"] or 2
 	end
 end))
+end
 
 -- ===== src\features\visual.lua =====
+do
 --!strict
 -- features/visual.luau
 local S = ModMenu.Services
 local Lighting = S.Lighting
 local RunService = S.RunService
+local Players = S.Players
+local PlayerUtil = ModMenu.Players
 
 ModMenu.Features = ModMenu.Features or {}
 ModMenu.Features.Visual = {}
@@ -2296,77 +5494,378 @@ ModMenu.Features.Visual.removeFog = function(_enabled: boolean)
 end
 
 ModMenu.Features.Visual.setFOV = function(value: number)
-	local cam = S.Workspace.CurrentCamera
-	if cam then cam.FieldOfView = value end
+	local cam = S.Workspace.CurrentCamera -- always read the live camera; a cached one goes stale after respawn/camera swaps
+	if cam then
+		if ModMenu.State.originalFOV == nil then
+			ModMenu.State.originalFOV = cam.FieldOfView
+		end
+		cam.FieldOfView = value
+	end
 end
+
+-- A respawn or a game camera swap resets FieldOfView to the game default.
+-- Re-apply the slider only when the user actually touched it, mirroring the
+-- movement-stat respawn hook. Registered once at module load (the connection
+-- id lets compat tear it down on re-execution).
+local function reapplyTouchedFOV()
+	if ModMenu.State.touched["visual.fov"] ~= true then
+		return
+	end
+	local value = ModMenu.State.numbers["visual.fov"]
+	if type(value) ~= "number" or value ~= value then
+		return
+	end
+	local cam = S.Workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	if ModMenu.State.originalFOV == nil then
+		ModMenu.State.originalFOV = cam.FieldOfView
+	end
+	if cam.FieldOfView ~= value then
+		pcall(function()
+			cam.FieldOfView = value
+		end)
+	end
+end
+ModMenu.Features.Visual.reapplyTouchedFOV = reapplyTouchedFOV
+
+table.insert(
+	ModMenu.State.getConnections("visual.fov"),
+	Players.LocalPlayer.CharacterAdded:Connect(function()
+		task.defer(reapplyTouchedFOV)
+	end)
+)
+table.insert(
+	ModMenu.State.getConnections("visual.fov"),
+	S.Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+		task.defer(reapplyTouchedFOV)
+	end)
+)
 
 ModMenu.Features.Visual.setClockTime = function(value: number)
 	-- The slider already stored `value`; just re-derive the Lighting state.
 	refreshLighting()
 end
 
-ModMenu.Features.Visual.esp = function(enabled: boolean)
-	local id = "visual.esp"
-	ModMenu.State.clearConnections(id)
-	if not enabled then
-		for _, p in S.Players:GetPlayers() do
-			if p.Character then
-				local old = p.Character:FindFirstChild("ModMenuESP")
-				if old then old:Destroy() end
+-- Restore the game's FOV and Lighting snapshot. Called by compat.luau before
+-- State is replaced on re-execution, and by Panic/Wipe paths. Slider state and
+-- widgets are synced to the restored values and the touched flags are cleared,
+-- so nothing is re-applied on the next respawn.
+ModMenu.Features.Visual.restoreOriginals = function()
+	local cam = S.Workspace.CurrentCamera
+	local originalFOV = ModMenu.State.originalFOV
+	if cam and originalFOV ~= nil then
+		pcall(function()
+			cam.FieldOfView = originalFOV
+		end)
+		if type(ModMenu.State.numbers) == "table" then
+			ModMenu.State.numbers["visual.fov"] = originalFOV
+		end
+		local setter = ModMenu.UI and ModMenu.UI.sliderSet and ModMenu.UI.sliderSet["visual.fov"]
+		if setter then
+			pcall(setter, originalFOV)
+		end
+	end
+	ModMenu.State.originalFOV = nil
+	local original = ModMenu.State.lightingOriginal
+	if original then
+		pcall(function()
+			Lighting.Brightness = original.Brightness
+			Lighting.ClockTime = original.ClockTime
+			Lighting.GlobalShadows = original.GlobalShadows
+			Lighting.FogEnd = original.FogEnd
+			Lighting.FogStart = original.FogStart
+		end)
+		if type(ModMenu.State.numbers) == "table" then
+			ModMenu.State.numbers["visual.clock"] = original.ClockTime
+		end
+		local setter = ModMenu.UI and ModMenu.UI.sliderSet and ModMenu.UI.sliderSet["visual.clock"]
+		if setter then
+			pcall(setter, original.ClockTime)
+		end
+	end
+	ModMenu.State.lightingOriginal = nil
+	if type(ModMenu.State.touched) == "table" then
+		ModMenu.State.touched["visual.fov"] = nil
+		ModMenu.State.touched["visual.clock"] = nil
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Player ESP
+--
+-- One Highlight + one BillboardGui per visible player, reused across scans and
+-- destroyed on toggle-off, PlayerRemoving, respawn/character replacement and
+-- re-execution. The scan is a throttled Heartbeat pass (4/s), not a per-frame
+-- sweep, and label text only changes when its value changes.
+-- ---------------------------------------------------------------------------
+
+local ESP_ID = "visual.esp"
+local ESP_SCAN_INTERVAL = 0.25
+local ESP_HIGHLIGHT_NAME = "ModMenuESP"
+local ESP_LABELS_NAME = "ModMenuESPLabels"
+
+local function espOn(): boolean
+	return ModMenu.State.toggles[ESP_ID] == true
+end
+
+local function localRoot(): BasePart?
+	local lp = Players.LocalPlayer
+	local char = lp and lp.Character
+	return if char then char:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+end
+
+local function espShouldShow(player: Player): (boolean, Model?, BasePart?)
+	local lp = Players.LocalPlayer
+	if player == lp then
+		return false
+	end
+	if ModMenu.State.toggles["visual.espTeamCheck"] == true and PlayerUtil.sameTeam(lp, player) then
+		return false
+	end
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root or not root:IsA("BasePart") then
+		return false
+	end
+	local maxDistance = ModMenu.State.numbers["visual.espMaxDistance"] or 0
+	if maxDistance > 0 then
+		local mine = localRoot()
+		if mine then
+			local distance = PlayerUtil.distanceBetween(mine.Position, root.Position)
+			if distance and distance > maxDistance then
+				return false
 			end
+		end
+	end
+	return true, character, root
+end
+
+local function destroyResource(instance: Instance?)
+	if instance then
+		pcall(function() instance:Destroy() end)
+	end
+end
+
+-- Remove anything our ESP may have left on a character (including objects from
+-- an older run whose State table is gone).
+local function scrubCharacter(character: Model?)
+	if not character then
+		return
+	end
+	for _, name in { ESP_HIGHLIGHT_NAME, ESP_LABELS_NAME } do
+		local old = character:FindFirstChild(name, true)
+		if old then
+			destroyResource(old)
+		end
+	end
+end
+
+local function cleanupPlayer(player: Player)
+	local record = ModMenu.State.espObjects[player]
+	if record then
+		destroyResource(record.highlight)
+		destroyResource(record.billboard)
+		ModMenu.State.espObjects[player] = nil
+	end
+	scrubCharacter(player.Character)
+end
+
+local function cleanupAllESP()
+	for player in ModMenu.State.espObjects do
+		local record = ModMenu.State.espObjects[player]
+		if record then
+			destroyResource(record.highlight)
+			destroyResource(record.billboard)
+		end
+	end
+	table.clear(ModMenu.State.espObjects)
+	for _, player in Players:GetPlayers() do
+		scrubCharacter(player.Character)
+	end
+end
+ModMenu.Features.Visual.cleanupESP = cleanupAllESP
+
+local function makeLabel(parent: Instance, order: number, yOffset: number): TextLabel
+	local label = Instance.new("TextLabel")
+	label.Name = "Line" .. tostring(order)
+	label.Size = UDim2.new(1, 0, 0, 15)
+	label.Position = UDim2.new(0, 0, 0, yOffset)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(255, 248, 251)
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 12
+	label.TextXAlignment = Enum.TextXAlignment.Center
+	label.TextStrokeTransparency = 0.3
+	label.Text = ""
+	label.Parent = parent
+	return label
+end
+
+local function createRecord(character: Model, root: BasePart): any
+	local highlight = Instance.new("Highlight")
+	highlight.Name = ESP_HIGHLIGHT_NAME
+	highlight.Adornee = character
+	highlight.Parent = character
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = ESP_LABELS_NAME
+	billboard.Adornee = root
+	billboard.AlwaysOnTop = true
+	billboard.LightInfluence = 0
+	billboard.Size = UDim2.fromOffset(190, 48)
+	billboard.StudsOffset = Vector3.new(0, 2.5, 0)
+	billboard.Parent = root
+
+	local nameLabel = makeLabel(billboard, 1, 0)
+	local healthLabel = makeLabel(billboard, 2, 15)
+	local distanceLabel = makeLabel(billboard, 3, 30)
+	return {
+		character = character,
+		highlight = highlight,
+		billboard = billboard,
+		nameLabel = nameLabel,
+		healthLabel = healthLabel,
+		distanceLabel = distanceLabel,
+		lastName = nil,
+		lastHealth = nil,
+		lastDistance = nil,
+	}
+end
+
+local function setLabel(label: TextLabel, text: string?, previous: string?)
+	if text == nil then
+		if label.Visible then
+			label.Visible = false
 		end
 		return
 	end
-	local function removeHighlight(char: Model?)
-		local old = char and char:FindFirstChild("ModMenuESP")
-		if old then old:Destroy() end
+	if not label.Visible then
+		label.Visible = true
 	end
-	local function applyTo(char: Model)
-		local existing = char:FindFirstChild("ModMenuESP")
-		if existing then return end
-		local hl = Instance.new("Highlight")
-		hl.Name = "ModMenuESP"
-		hl.FillTransparency = 0.5
-		hl.OutlineTransparency = 0
-		hl.FillColor = ModMenu.Theme.accent()
-		hl.OutlineColor = Color3.new(1, 1, 1)
-		hl.Parent = char
+	if text ~= previous then
+		label.Text = text
 	end
-	for _, p in S.Players:GetPlayers() do
-		if p ~= S.Players.LocalPlayer and p.Character then applyTo(p.Character) end
+end
+
+local function updateRecord(record: any, player: Player, root: BasePart)
+	local highlight = record.highlight
+	if highlight then
+		highlight.FillColor = ModMenu.Theme.accent()
+		highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+		highlight.FillTransparency = math.clamp(ModMenu.State.numbers["visual.espFillTransparency"] or 0.5, 0, 1)
+		highlight.OutlineTransparency = if ModMenu.State.toggles["visual.espOutline"] == false then 1 else 0
+		highlight.Adornee = record.character
 	end
-	-- Clean up when a player leaves: some games keep a character around after
-	-- its player disconnects, and the highlight would linger on it.
-	local removing = S.Players.PlayerRemoving:Connect(function(p)
-		removeHighlight(p.Character)
+	if record.billboard and record.billboard.Parent ~= root then
+		record.billboard.Parent = root
+		record.billboard.Adornee = root
+	end
+
+	local showName = ModMenu.State.toggles["visual.espNames"] ~= false
+	local showHealth = ModMenu.State.toggles["visual.espHealth"] ~= false
+	local showDistance = ModMenu.State.toggles["visual.espDistance"] ~= false
+
+	local nameText: string? = nil
+	if showName then
+		local display = if player.DisplayName and player.DisplayName ~= player.Name then player.DisplayName else player.Name
+		nameText = string.format("%s", display)
+	end
+	setLabel(record.nameLabel, nameText, record.lastName)
+	record.lastName = nameText
+
+	local healthText: string? = nil
+	if showHealth then
+		local humanoid = record.character and record.character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.MaxHealth > 0 then
+			local health = math.max(0, humanoid.Health)
+			healthText = string.format("%d/%d HP", math.floor(health + 0.5), math.floor(humanoid.MaxHealth + 0.5))
+		end
+	end
+	setLabel(record.healthLabel, healthText, record.lastHealth)
+	record.lastHealth = healthText
+
+	local distanceText: string? = nil
+	if showDistance then
+		local mine = localRoot()
+		if mine then
+			local distance = PlayerUtil.distanceBetween(mine.Position, root.Position)
+			if distance then
+				distanceText = string.format("%d studs", math.floor(distance + 0.5))
+			end
+		end
+	end
+	setLabel(record.distanceLabel, distanceText, record.lastDistance)
+	record.lastDistance = distanceText
+end
+
+local function scanESP()
+	local players = Players:GetPlayers()
+	local present: { [Player]: boolean } = {}
+	for _, player in players do
+		present[player] = true
+	end
+	for player in ModMenu.State.espObjects do
+		if not present[player] then
+			cleanupPlayer(player)
+		end
+	end
+	if not espOn() then
+		cleanupAllESP()
+		return
+	end
+	for _, player in players do
+		local show, character, root = espShouldShow(player)
+		if show and character and root then
+			local record = ModMenu.State.espObjects[player]
+			if not record or record.character ~= character or not record.highlight or record.highlight.Parent == nil then
+				cleanupPlayer(player)
+				record = createRecord(character, root)
+				ModMenu.State.espObjects[player] = record
+			end
+			updateRecord(record, player, root)
+		else
+			cleanupPlayer(player)
+		end
+	end
+end
+
+-- Immediate rescan for the ESP settings widgets/commands (scan is otherwise
+-- throttled). Cheap enough to call on the occasional slider change.
+ModMenu.Features.Visual.refreshESP = function()
+	if espOn() then
+		scanESP()
+	end
+end
+
+ModMenu.Features.Visual.esp = function(enabled: boolean)
+	ModMenu.State.clearConnections(ESP_ID)
+	cleanupAllESP()
+	if not enabled then
+		return
+	end
+	scanESP()
+	local removing = Players.PlayerRemoving:Connect(function(player: Player)
+		cleanupPlayer(player)
 	end)
-	table.insert(ModMenu.State.getConnections(id), removing)
-	-- The Heartbeat pass already adds/removes highlights for every player,
-	-- including respawns and joins, so no per-player CharacterAdded tracking is
-	-- needed (that would leak a connection for every player who left).
-	-- It is throttled to a few checks per second: a per-frame sweep over every
-	-- player is pure overhead for a purely visual effect.
+	table.insert(ModMenu.State.getConnections(ESP_ID), removing)
+
 	local nextScan = 0
 	local conn = RunService.Heartbeat:Connect(function()
 		local now = os.clock()
 		if now < nextScan then
 			return
 		end
-		nextScan = now + 0.25
-		for _, p in S.Players:GetPlayers() do
-			if p ~= S.Players.LocalPlayer and p.Character then
-				if ModMenu.State.toggles["visual.esp"] then
-					applyTo(p.Character)
-				else
-					removeHighlight(p.Character)
-				end
-			end
-		end
+		nextScan = now + ESP_SCAN_INTERVAL
+		scanESP()
 	end)
-	table.insert(ModMenu.State.getConnections(id), conn)
+	table.insert(ModMenu.State.getConnections(ESP_ID), conn)
+end
 end
 
 -- ===== src\features\character.lua =====
+do
 --!strict
 -- features/character.luau
 local S = ModMenu.Services
@@ -2392,20 +5891,28 @@ end
 
 ModMenu.Features.Character.platformStand = function(enabled: boolean)
 	local h = hum()
+	ModMenu.State.originalPlatformStand = ModMenu.State.originalPlatformStand or {}
 	if enabled then
 		if not h then return end
-		ModMenu.State.originalPlatformStand[h] = h.PlatformStand
+		-- Snapshot once per humanoid. Double-enable must not overwrite the real
+		-- original with the `true` we just applied.
+		if ModMenu.State.originalPlatformStand[h] == nil then
+			local original = h.PlatformStand
+			ModMenu.State.originalPlatformStand[h] = original == true
+		end
 		h.PlatformStand = true
 	else
 		if h then
 			local original = ModMenu.State.originalPlatformStand[h]
-			h.PlatformStand = if original ~= nil then original else false
+			-- Nil-guard: a humanoid we never snapshotted (e.g. respawned while
+			-- the toggle was on) must not index a missing entry.
+			h.PlatformStand = if original ~= nil then original == true else false
 			ModMenu.State.originalPlatformStand[h] = nil
 		end
 		-- Drop entries for humanoids that no longer exist (old characters) so
 		-- the table cannot grow across respawns.
 		for humanoid in ModMenu.State.originalPlatformStand do
-			if humanoid.Parent == nil then
+			if humanoid == nil or humanoid.Parent == nil then
 				ModMenu.State.originalPlatformStand[humanoid] = nil
 			end
 		end
@@ -2604,6 +6111,13 @@ table.insert(ModMenu.State.getConnections("character.respawn"), S.Players.LocalP
 	ModMenu.State.invisibleDisplay = nil
 
 	if ModMenu.State.toggles["character.platformStand"] then
+		-- Record the new humanoid's original before forcing it on. Without this
+		-- the respawned humanoid has no snapshot and toggling off would guess.
+		ModMenu.State.originalPlatformStand = ModMenu.State.originalPlatformStand or {}
+		if ModMenu.State.originalPlatformStand[h] == nil then
+			local original = h.PlatformStand
+			ModMenu.State.originalPlatformStand[h] = original == true
+		end
 		h.PlatformStand = true
 	end
 	-- Wait a frame so the character's body parts are fully parented first.
@@ -2619,8 +6133,511 @@ table.insert(ModMenu.State.getConnections("character.respawn"), S.Players.LocalP
 		end
 	end)
 end))
+end
+
+-- ===== src\features\waypoints.lua =====
+do
+--!strict
+-- features/waypoints.luau
+-- Named, per-PlaceId waypoint store + teleport and optional 3D markers.
+-- The list logic lives in core/waypoints.luau (pure/tested); this module owns
+-- the live character, Lighting/theme and workspace marker side effects.
+
+local S = ModMenu.Services
+local W = ModMenu.Waypoints
+
+ModMenu.Features = ModMenu.Features or {}
+ModMenu.Features.Waypoints = {}
+local Feature = ModMenu.Features.Waypoints
+
+local function placeKey(): string
+	local ok, key = pcall(function()
+		return tostring(game.PlaceId)
+	end)
+	if ok and type(key) == "string" and key ~= "" and key ~= "nil" then
+		return key
+	end
+	return "0"
+end
+Feature.placeKey = placeKey
+
+local function root(): BasePart?
+	local lp = S.Players.LocalPlayer
+	local c = lp and lp.Character
+	return if c then c:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+end
+
+local function tpBypass(seconds: number?)
+	local protection = ModMenu.Features and ModMenu.Features.Protection
+	if protection and type(protection.bypass) == "function" then
+		pcall(protection.bypass, seconds or 1)
+	end
+end
+
+-- Ensure the canonical map and the legacy current-place alias point at the
+-- same list. Called by every public entry point, so a place change within one
+-- session (rare) can never mix two maps.
+local function list()
+	local State = ModMenu.State
+	if type(State.waypointsByPlace) ~= "table" then
+		State.waypointsByPlace = {}
+	end
+	local key = placeKey()
+	local current = State.waypointsByPlace[key]
+	if type(current) ~= "table" then
+		current = {}
+		State.waypointsByPlace[key] = current
+	end
+	State.waypoints = current
+	return current
+end
+
+local function changed()
+	if type(Feature.onChanged) == "function" then
+		pcall(Feature.onChanged)
+	end
+end
+
+local function persist()
+	if ModMenu.Config and type(ModMenu.Config.save) == "function" then
+		pcall(ModMenu.Config.save)
+	end
+end
+
+function Feature.getList(): { any }
+	return list()
+end
+
+function Feature.format(): string
+	return W.format(list(), placeKey())
+end
+
+function Feature.names(): { string }
+	return W.names(list())
+end
+
+function Feature.save(name: string?): (boolean, string)
+	local r = root()
+	if not r then
+		return false, "No character to save a waypoint at"
+	end
+	local ok, message, waypoint = W.add(list(), name, r.Position, W.MAX)
+	if not ok then
+		ModMenu.Notify("Waypoint", message)
+		return false, message
+	end
+	persist()
+	Feature.refreshMarkers()
+	changed()
+	local label = if waypoint and waypoint.name then waypoint.name else tostring(name)
+	ModMenu.Notify("Waypoint", string.format("%s: %s", if message == "updated" then "Updated" else "Saved", label))
+	return true, string.format("%s waypoint %s", if message == "updated" then "Updated" else "Saved", label)
+end
+
+function Feature.goto_(query: any): (boolean, string)
+	local l = list()
+	local index = W.indexOf(l, query)
+	if not index then
+		return false, "Waypoint not found: " .. tostring(query)
+	end
+	local r = root()
+	if not r then
+		return false, "No character to teleport"
+	end
+	local waypoint = l[index]
+	tpBypass(1)
+	r.CFrame = CFrame.new(waypoint.position)
+	return true, "Teleported to " .. waypoint.name
+end
+
+function Feature.remove(query: any): (boolean, string)
+	local ok, message = W.remove(list(), query)
+	if ok then
+		persist()
+		Feature.refreshMarkers()
+		changed()
+		ModMenu.Notify("Waypoint", message)
+	end
+	return ok, message
+end
+
+function Feature.clear(): (boolean, string)
+	local count = W.clear(list())
+	persist()
+	Feature.refreshMarkers()
+	changed()
+	local message = string.format("Cleared %d waypoint(s) for this place", count)
+	ModMenu.Notify("Waypoint", message)
+	return true, message
+end
+
+-- ---------------------------------------------------------------------------
+-- Optional world markers
+-- ---------------------------------------------------------------------------
+
+local function destroyMarkers()
+	local folder = ModMenu.State.waypointMarkerFolder
+	if folder then
+		pcall(function() folder:Destroy() end)
+	end
+	ModMenu.State.waypointMarkerFolder = nil
+end
+
+function Feature.refreshMarkers()
+	destroyMarkers()
+	if ModMenu.State.toggles["waypoints.markers"] ~= true then
+		return
+	end
+	local folder = Instance.new("Folder")
+	folder.Name = "ModMenuWaypointMarkers"
+	folder.Parent = S.Workspace
+
+	local accent = ModMenu.Theme and ModMenu.Theme.accent and ModMenu.Theme.accent() or Color3.fromRGB(255, 143, 180)
+	for index, waypoint in list() do
+		pcall(function()
+			local marker = Instance.new("Part")
+			marker.Name = "ModMenuWaypoint_" .. tostring(index)
+			marker.Anchored = true
+			marker.CanCollide = false
+			marker.CanQuery = false
+			marker.CanTouch = false
+			marker.CastShadow = false
+			marker.Size = Vector3.new(1.5, 1.5, 1.5)
+			marker.Transparency = 0.35
+			marker.Color = accent
+			marker.Material = Enum.Material.Neon
+			marker.Position = waypoint.position
+			marker.Parent = folder
+
+			local billboard = Instance.new("BillboardGui")
+			billboard.Name = "Label"
+			billboard.Adornee = marker
+			billboard.AlwaysOnTop = true
+			billboard.Size = UDim2.fromOffset(180, 24)
+			billboard.StudsOffset = Vector3.new(0, 2, 0)
+			billboard.Parent = marker
+
+			local label = Instance.new("TextLabel")
+			label.Size = UDim2.fromScale(1, 1)
+			label.BackgroundTransparency = 1
+			label.Text = waypoint.name
+			label.TextColor3 = Color3.fromRGB(255, 248, 251)
+			label.TextScaled = true
+			label.Font = Enum.Font.GothamBold
+			label.Parent = billboard
+		end)
+	end
+	ModMenu.State.waypointMarkerFolder = folder
+end
+
+function Feature.setMarkers(_enabled: boolean)
+	Feature.refreshMarkers()
+end
+
+function Feature.cleanup()
+	destroyMarkers()
+end
+
+-- Backwards-compatible wrappers on Movement (older commands/UI used these).
+local function installMovementWrappers()
+	local Movement = ModMenu.Features and ModMenu.Features.Movement
+	if not Movement then
+		return
+	end
+	Movement.getWaypoints = function()
+		return Feature.getList()
+	end
+	Movement.saveWaypoint = function(name: string?)
+		Feature.save(name)
+	end
+	Movement.teleportWaypoint = function(index: number)
+		Feature.goto_(index)
+	end
+end
+installMovementWrappers()
+end
+
+-- ===== src\features\playerutil.lua =====
+do
+--!strict
+-- features/playerutil.luau
+-- Player-facing helpers: resolution, teleport-to-player, spectate/view,
+-- follow/unfollow with cleanup, copy position/info and a live player list.
+-- Name resolution itself lives in core/players.luau (pure/tested).
+
+local S = ModMenu.Services
+local Players = S.Players
+local RunService = S.RunService
+local PU = ModMenu.Players
+
+ModMenu.Features = ModMenu.Features or {}
+ModMenu.Features.PlayerUtil = {}
+local Feature = ModMenu.Features.PlayerUtil
+
+local function localPlayer(): Player?
+	return Players.LocalPlayer
+end
+
+local function rootOf(player: Player?): BasePart?
+	local character = player and player.Character
+	return if character then character:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+end
+
+local function humanoidOf(player: Player?): Humanoid?
+	local character = player and player.Character
+	return if character then character:FindFirstChildOfClass("Humanoid") else nil
+end
+
+local function camera(): Camera?
+	return S.Workspace.CurrentCamera
+end
+
+local function tpBypass(seconds: number?)
+	local protection = ModMenu.Features and ModMenu.Features.Protection
+	if protection and type(protection.bypass) == "function" then
+		pcall(protection.bypass, seconds or 1)
+	end
+end
+
+function Feature.resolve(query: string?): (Player?, string?)
+	return PU.resolve(query, Players:GetPlayers(), Players.LocalPlayer)
+end
+
+function Feature.requireTarget(query: string?): (Player?, string?)
+	local player, err = Feature.resolve(query)
+	if not player then
+		return nil, err or "Player not found"
+	end
+	return player, nil
+end
+
+function Feature.teleportTo(query: any): (boolean, string)
+	local player, err = Feature.requireTarget(tostring(query or ""))
+	if not player then
+		return false, err or "Player not found"
+	end
+	if player == localPlayer() then
+		return false, "You are already yourself"
+	end
+	local myRoot = rootOf(localPlayer())
+	if not myRoot then
+		return false, "No character to teleport"
+	end
+	local target = rootOf(player)
+	if not target then
+		return false, "No character for " .. player.Name
+	end
+	tpBypass(1)
+	myRoot.CFrame = CFrame.new(target.Position)
+	return true, "Teleported to " .. player.Name
+end
+
+-- One-shot camera target. Modeled on Character.view but works with the robust
+-- resolver so partial names/DisplayNames behave like the other commands.
+-- Viewing stops any follow loop first: otherwise the next follow Heartbeat
+-- would immediately steal the camera back from the player just selected.
+function Feature.view(query: any): (boolean, string)
+	local player, err = Feature.requireTarget(tostring(query or ""))
+	if not player then
+		return false, err or "Player not found"
+	end
+	local humanoid = humanoidOf(player)
+	local cam = camera()
+	if not humanoid or not cam then
+		return false, "No character for " .. player.Name
+	end
+	Feature.unfollow(false)
+	cam.CameraSubject = humanoid
+	ModMenu.State.viewTarget = player
+	return true, "Viewing " .. player.Name
+end
+
+function Feature.unview(): (boolean, string)
+	-- unview is also the escape hatch from a follow loop; stop it first.
+	Feature.unfollow(false)
+	local cam = camera()
+	local humanoid = humanoidOf(localPlayer())
+	if cam and humanoid then
+		cam.CameraSubject = humanoid
+	end
+	ModMenu.State.viewTarget = nil
+	return true, "Camera returned to you"
+end
+
+function Feature.follow(query: any): (boolean, string)
+	local player, err = Feature.requireTarget(tostring(query or ""))
+	if not player then
+		return false, err or "Player not found"
+	end
+	if player == localPlayer() then
+		return false, "You cannot follow yourself"
+	end
+	-- Validate the NEW target before tearing down the current one. A failed
+	-- follow must leave the old follow/camera state exactly as it was, not
+	-- half-restored.
+	local targetHumanoid = humanoidOf(player)
+	if not targetHumanoid or targetHumanoid.Health <= 0 then
+		return false, "No character for " .. player.Name
+	end
+
+	Feature.unfollow(false)
+
+	local id = "player.follow"
+	ModMenu.State.followTarget = player
+	local function applySubject(): boolean
+		local humanoid = humanoidOf(player)
+		local cam = camera()
+		if humanoid and humanoid.Health > 0 and cam then
+			cam.CameraSubject = humanoid
+			ModMenu.State.viewTarget = player
+			return true
+		end
+		return false
+	end
+	if not applySubject() then
+		-- Could not attach (character vanished between validation and now):
+		-- restore the local camera instead of leaving a broken follow state.
+		Feature.unfollow(true)
+		return false, "No character for " .. player.Name
+	end
+
+	local removing = Players.PlayerRemoving:Connect(function(gone: Player)
+		if gone == player then
+			Feature.unfollow()
+			ModMenu.Notify("Follow", "Stopped following " .. player.Name .. " (left the server)")
+		end
+	end)
+	table.insert(ModMenu.State.getConnections(id), removing)
+
+	local nextScan = 0
+	local conn = RunService.Heartbeat:Connect(function()
+		local now = os.clock()
+		if now < nextScan then
+			return
+		end
+		nextScan = now + 0.25
+		if ModMenu.State.followTarget ~= player then
+			return
+		end
+		if player.Parent == nil then
+			Feature.unfollow()
+			return
+		end
+		applySubject()
+	end)
+	table.insert(ModMenu.State.getConnections(id), conn)
+	return true, "Following " .. player.Name .. " (use unfollow to stop)"
+end
+
+function Feature.unfollow(restoreCamera: boolean?): (boolean, string)
+	local wasFollowing = ModMenu.State.followTarget
+	ModMenu.State.followTarget = nil
+	ModMenu.State.clearConnections("player.follow")
+	ModMenu.State.viewTarget = nil
+	if restoreCamera ~= false then
+		local cam = camera()
+		local humanoid = humanoidOf(localPlayer())
+		if cam and humanoid then
+			pcall(function() cam.CameraSubject = humanoid end)
+		end
+	end
+	if wasFollowing then
+		return true, "Stopped following " .. tostring(wasFollowing.Name)
+	end
+	return true, "Not following anyone"
+end
+
+function Feature.copyPosition(query: any): (boolean, string)
+	local player, err = Feature.requireTarget(tostring(query or ""))
+	if not player then
+		return false, err or "Player not found"
+	end
+	local root = rootOf(player)
+	if not root then
+		return false, "No character for " .. player.Name
+	end
+	local pos = root.Position
+	local text = string.format("%.2f, %.2f, %.2f", pos.X, pos.Y, pos.Z)
+	if everyClipboard then
+		pcall(everyClipboard, text)
+		return true, string.format("Copied %s position: %s", player.Name, text)
+	end
+	return true, string.format("%s position: %s (clipboard unavailable)", player.Name, text)
+end
+
+function Feature.copyInfo(query: any): (boolean, string)
+	local player, err = Feature.requireTarget(tostring(query or ""))
+	if not player then
+		return false, err or "Player not found"
+	end
+	local text = PU.formatInfo(player)
+	if everyClipboard then
+		pcall(everyClipboard, text)
+		return true, "Copied: " .. text
+	end
+	return true, text .. " (clipboard unavailable)"
+end
+
+function Feature.info(query: any?): (boolean, string)
+	local player = localPlayer()
+	if query ~= nil and tostring(query) ~= "" then
+		local err
+		player, err = Feature.requireTarget(tostring(query))
+		if not player then
+			return false, err or "Player not found"
+		end
+	end
+	if not player then
+		return false, "No local player"
+	end
+	local myRoot = rootOf(localPlayer())
+	local targetRoot = rootOf(player)
+	local distance = PU.distanceBetween(myRoot and myRoot.Position, targetRoot and targetRoot.Position)
+	local extra = if distance then string.format("Distance: %.0f studs", distance) else nil
+	return true, PU.formatInfo(player, extra)
+end
+
+function Feature.list(): (boolean, string)
+	local localRoot = rootOf(localPlayer())
+	local entries: { string } = {}
+	local players = Players:GetPlayers()
+	for _, player in players do
+		local targetRoot = rootOf(player)
+		local distance = PU.distanceBetween(localRoot and localRoot.Position, targetRoot and targetRoot.Position)
+		local extra: { string } = {}
+		local okTeam, teamName = pcall(function()
+			local team = player.Team
+			return if team then tostring(team.Name) else nil
+		end)
+		if okTeam and teamName then
+			table.insert(extra, teamName)
+		end
+		if distance then
+			table.insert(extra, string.format("%.0f studs", distance))
+		end
+		local suffix = if #extra > 0 then " [" .. table.concat(extra, ", ") .. "]" else ""
+		local display = if player.DisplayName and player.DisplayName ~= player.Name then " (" .. player.DisplayName .. ")" else ""
+		table.insert(entries, "  " .. player.Name .. display .. suffix)
+	end
+	table.sort(entries)
+	return true, string.format("%d player(s):\n%s", #players, table.concat(entries, "\n"))
+end
+
+-- Re-execution without a toggle active: restore the camera and drop the loop.
+function Feature.cleanup()
+	ModMenu.State.followTarget = nil
+	ModMenu.State.viewTarget = nil
+	ModMenu.State.clearConnections("player.follow")
+	local cam = camera()
+	local humanoid = humanoidOf(localPlayer())
+	if cam and humanoid then
+		pcall(function() cam.CameraSubject = humanoid end)
+	end
+end
+end
 
 -- ===== src\features\utility.lua =====
+do
 --!strict
 -- features/utility.luau
 local S = ModMenu.Services
@@ -2641,19 +6658,46 @@ end
 
 -- Click TP / Delete / tool grabber connections handled via movement clickTeleport id and utility ids.
 
+local function isTerrain(part: Instance?): boolean
+	if not part then
+		return false
+	end
+	local ok, terrain = pcall(function()
+		return part:IsA("Terrain")
+	end)
+	return ok and terrain == true
+end
+
+-- Restore one hidden part. The original parent may itself have been destroyed
+-- (or had its parent locked) while the part was hidden; fall back to Workspace
+-- instead of throwing and losing the part for the rest of the session.
+local function restoreHiddenPart(part: Instance, record: any)
+	if not part or part.Parent ~= nil then
+		return
+	end
+	local originalParent = if type(record) == "table" then record.parent else record
+	if typeof(originalParent) == "Instance" then
+		local ok = pcall(function()
+			part.Parent = originalParent
+		end)
+		if ok and part.Parent ~= nil then
+			return
+		end
+	end
+	pcall(function()
+		part.Parent = S.Workspace
+	end)
+end
+
 ModMenu.Features.Utility.clickDelete = function(enabled: boolean)
 	local id = "utility.clickDelete"
 	ModMenu.State.clearConnections(id)
+	ModMenu.State.hiddenParts = ModMenu.State.hiddenParts or {}
 	if not enabled then
-		-- restore hidden parts to their original parent
-		for part, originalParent in ModMenu.State.hiddenParts do
-			if part and part.Parent == nil then
-				if typeof(originalParent) == "Instance" then
-					part.Parent = originalParent
-				else
-					part.Parent = S.Workspace
-				end
-			end
+		-- Restore every part individually: one stale/destroyed parent must not
+		-- abort the rest of the loop.
+		for part, record in ModMenu.State.hiddenParts do
+			restoreHiddenPart(part, record)
 		end
 		table.clear(ModMenu.State.hiddenParts)
 		return
@@ -2669,9 +6713,14 @@ ModMenu.Features.Utility.clickDelete = function(enabled: boolean)
 		local target = mouse.Target
 		-- Never delete parts of a character rig (ours or another player's):
 		-- hiding a player's limb client-side is not what "click delete" means.
-		if target and target:IsA("BasePart") and not isCharacterPart(target) then
-			ModMenu.State.hiddenParts[target] = target.Parent
-			target.Parent = nil
+		-- Terrain cannot be unparented and has no per-part restore.
+		if target and target:IsA("BasePart") and not isTerrain(target) and not isCharacterPart(target) then
+			if target.Parent ~= nil and ModMenu.State.hiddenParts[target] == nil then
+				ModMenu.State.hiddenParts[target] = { parent = target.Parent }
+				pcall(function()
+					target.Parent = nil
+				end)
+			end
 		end
 	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
@@ -2709,46 +6758,98 @@ ModMenu.Features.Utility.toolGrabber = function(enabled: boolean)
 	table.insert(ModMenu.State.getConnections(id), conn)
 end
 
+local WORKSPACE_VISIBILITY_ID = "utility.workspaceVisibility"
+
+local function workspaceVisibilityDefault(): number
+	local entry = ModMenu.Actions and ModMenu.Actions.registry and ModMenu.Actions.registry[WORKSPACE_VISIBILITY_ID]
+	if entry and type(entry.initial) == "number" then
+		return entry.initial
+	end
+	return 1
+end
+
+-- Push the restored value into canonical state and the slider widget without
+-- marking it touched or firing the feature again.
+local function syncWorkspaceVisibility(value: number)
+	ModMenu.State.numbers[WORKSPACE_VISIBILITY_ID] = value
+	ModMenu.State.touched[WORKSPACE_VISIBILITY_ID] = nil
+	local setter = ModMenu.UI and ModMenu.UI.sliderSet and ModMenu.UI.sliderSet[WORKSPACE_VISIBILITY_ID]
+	if setter then
+		pcall(setter, value)
+	end
+end
+
 ModMenu.Features.Utility.workspaceVisibility = function(value: number)
 	value = math.clamp(value, 0, 1)
+	ModMenu.State.workspaceVisibilityOriginal = ModMenu.State.workspaceVisibilityOriginal or {}
 	if next(ModMenu.State.workspaceVisibilityOriginal) == nil then
 		for _, part in S.Workspace:GetDescendants() do
-			if part:IsA("BasePart") and not isCharacterPart(part) then
-				ModMenu.State.workspaceVisibilityOriginal[part] = part.Transparency
+			local ok, isPart = pcall(function()
+				return part:IsA("BasePart") and not isTerrain(part) and not isCharacterPart(part)
+			end)
+			if ok and isPart then
+				local okRead, transparency = pcall(function()
+					return part.Transparency
+				end)
+				if okRead and type(transparency) == "number" then
+					ModMenu.State.workspaceVisibilityOriginal[part] = transparency
+				end
 			end
 		end
 	end
 	for part, original in ModMenu.State.workspaceVisibilityOriginal do
-		if part and part.Parent then
-			part.Transparency = original + (1 - original) * (1 - value)
-		end
+		pcall(function()
+			if part.Parent then
+				part.Transparency = original + (1 - original) * (1 - value)
+			end
+		end)
 	end
 end
 
 ModMenu.Features.Utility.restoreWorkspaceVisibility = function()
+	ModMenu.State.workspaceVisibilityOriginal = ModMenu.State.workspaceVisibilityOriginal or {}
 	for part, original in ModMenu.State.workspaceVisibilityOriginal do
-		if part and part.Parent then
-			part.Transparency = original
-		end
+		pcall(function()
+			if part.Parent then
+				part.Transparency = original
+			end
+		end)
 	end
 	table.clear(ModMenu.State.workspaceVisibilityOriginal)
+	-- Restoring is a state transition, not just a visual one: reset the slider
+	-- value, clear the touched flag and update the widget so a respawn/wipe
+	-- cannot re-apply the faded value.
+	syncWorkspaceVisibility(workspaceVisibilityDefault())
 end
 
 ModMenu.Features.Utility.lockWorkspace = function(enabled: boolean)
+	ModMenu.State.lockedPartsOriginal = ModMenu.State.lockedPartsOriginal or {}
 	if enabled then
 		if next(ModMenu.State.lockedPartsOriginal) == nil then
 			for _, part in S.Workspace:GetDescendants() do
-				if part:IsA("BasePart") and not isCharacterPart(part) then
-					ModMenu.State.lockedPartsOriginal[part] = part.Anchored
-					part.Anchored = true
+				local ok, isPart = pcall(function()
+					return part:IsA("BasePart") and not isTerrain(part) and not isCharacterPart(part)
+				end)
+				if ok and isPart then
+					local okRead, anchored = pcall(function()
+						return part.Anchored
+					end)
+					pcall(function()
+						part.Anchored = true
+					end)
+					if okRead then
+						ModMenu.State.lockedPartsOriginal[part] = anchored
+					end
 				end
 			end
 		end
 	else
 		for part, original in ModMenu.State.lockedPartsOriginal do
-			if part and part.Parent then
-				part.Anchored = original
-			end
+			pcall(function()
+				if part.Parent then
+					part.Anchored = original
+				end
+			end)
 		end
 		table.clear(ModMenu.State.lockedPartsOriginal)
 	end
@@ -2817,8 +6918,10 @@ ModMenu.Features.Utility.playerInfo = function(targetName: string?)
 	end
 	ModMenu.Notify("Player Info", string.format("%s | Age: %d | Id: %d", target.Name, target.AccountAge, target.UserId))
 end
+end
 
 -- ===== src\features\teleport.lua =====
+do
 --!strict
 -- features/teleport.luau
 local S = ModMenu.Services
@@ -2870,7 +6973,14 @@ end
 local REJOIN_LOADSTRING = 'loadstring(game:HttpGet("' .. ModMenu.Config.repoBase .. 'loader.lua"))()'
 local rejoinQueued = false
 
-ModMenu.Features.Teleport.rejoin = function()
+-- Exposed so a stuck queue (executor accepted the callback but teleport then
+-- failed) can be cleared and the user can retry, and so tests can assert the
+-- reset path.
+ModMenu.Features.Teleport.resetRejoinQueue = function()
+	rejoinQueued = false
+end
+
+ModMenu.Features.Teleport.rejoin = function(): (boolean, string)
 	-- Teleports create a fresh DataModel: queue the loader so the menu
 	-- rebuilds itself in the new session (needs executor teleport-queue support).
 	-- util compat resolves queue_on_teleport under several executor names.
@@ -2879,22 +6989,43 @@ ModMenu.Features.Teleport.rejoin = function()
 	local queue = queueteleport
 		or queue_on_teleport
 		or (ModMenu.Compat and ModMenu.Compat.getSyn and ModMenu.Compat.getSyn("queue_on_teleport"))
-	if queue and not rejoinQueued then
-		pcall(queue, REJOIN_LOADSTRING)
-		rejoinQueued = true
-	elseif not queue then
+	local queued = false
+	if queue then
+		queued = pcall(queue, REJOIN_LOADSTRING)
+		if queued then
+			rejoinQueued = true
+			-- If the teleport is silently rejected (server-side block), do not
+			-- leave the queue flag stuck for the rest of the session.
+			task.delay(10, function()
+				rejoinQueued = false
+			end)
+		end
+	else
 		ModMenu.Notify("Rejoin", "This executor can't auto-run after rejoin. Enable auto-execute or rerun the script.")
 	end
-	pcall(function()
-		if game.JobId ~= "" then
-			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, S.Players.LocalPlayer)
+
+	local ok, err = pcall(function()
+		local job = game.JobId
+		local lp = S.Players.LocalPlayer
+		if type(job) == "string" and job ~= "" then
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, job, lp)
 		else
-			TeleportService:Teleport(game.PlaceId, S.Players.LocalPlayer)
+			TeleportService:Teleport(game.PlaceId, lp)
 		end
 	end)
+	if not ok then
+		-- A failed teleport must not leave the queue flag stuck for the rest of
+		-- this session.
+		rejoinQueued = false
+		ModMenu.Notify("Rejoin", "Rejoin failed: " .. tostring(err))
+		return false, "Rejoin failed: " .. tostring(err)
+	end
+	return true, if queued then "Rejoining (loader queued)" else "Rejoining"
+end
 end
 
 -- ===== src\features\world.lua =====
+do
 --!strict
 -- features/world.luau
 
@@ -2922,8 +7053,245 @@ ModMenu.Features.World.antiLag = function(enabled: boolean)
 		Visual.refreshLighting()
 	end
 end
+end
+
+-- ===== src\features\qol.lua =====
+do
+--!strict
+-- features/qol.luau
+-- Anti-idle and server utilities that only use supported Roblox APIs.
+-- Server hop intentionally uses TeleportService:Teleport (Roblox picks the
+-- server); there is no public API to request the least-populated server, and
+-- this menu never pretends otherwise.
+
+local S = ModMenu.Services
+local Players = S.Players
+local RunService = S.RunService
+local TeleportService = S.TeleportService
+
+ModMenu.Features = ModMenu.Features or {}
+ModMenu.Features.QoL = {}
+local Feature = ModMenu.Features.QoL
+
+local ANTI_IDLE_ID = "qol.antiIdle"
+local MAX_JOBID_LENGTH = 64
+
+local function trim(value: string): string
+	return (string.gsub(string.gsub(value, "^%s+", ""), "%s+$", ""))
+end
+
+local function virtualUser(): any?
+	local ok, service = pcall(function()
+		return game:GetService("VirtualUser")
+	end)
+	if not ok or not service then
+		return nil
+	end
+	local okCheck, usable = pcall(function()
+		return typeof(service) == "Instance" and type(service.CaptureController) == "function"
+	end)
+	if okCheck and usable then
+		return service
+	end
+	return nil
+end
+
+local function sendActivity(): boolean
+	local vu = virtualUser()
+	if not vu then
+		return false
+	end
+	pcall(function()
+		vu:CaptureController()
+	end)
+	-- Space key is the least intrusive activity signal; fall back to a click
+	-- for executors whose VirtualUser only exposes the mouse API.
+	local pressed = pcall(function()
+		vu:ButtonDown(Enum.KeyCode.Space)
+	end)
+	if pressed then
+		pcall(function()
+			vu:ButtonUp(Enum.KeyCode.Space)
+		end)
+		return true
+	end
+	return pcall(function()
+		vu:ClickButton1(Vector2.new(0, 0))
+	end)
+end
+
+local function stopAntiIdle(message: string?)
+	ModMenu.State.toggles[ANTI_IDLE_ID] = false
+	local syncers = (ModMenu.UI and ModMenu.UI.toggleSync and ModMenu.UI.toggleSync[ANTI_IDLE_ID]) or {}
+	for _, sync in syncers do
+		pcall(sync, false)
+	end
+	ModMenu.State.clearConnections(ANTI_IDLE_ID)
+	if ModMenu.Config and type(ModMenu.Config.save) == "function" then
+		pcall(ModMenu.Config.save)
+	end
+	if message then
+		ModMenu.Notify("Anti-Idle", message)
+	end
+end
+
+function Feature.antiIdle(enabled: boolean)
+	ModMenu.State.clearConnections(ANTI_IDLE_ID)
+	if not enabled then
+		return
+	end
+	if not virtualUser() then
+		stopAntiIdle("This executor does not expose Roblox's VirtualUser service")
+		return
+	end
+
+	local elapsed = 0
+	local announced = false
+	local conn = RunService.Heartbeat:Connect(function(dt: number)
+		elapsed += dt
+		local interval = math.clamp(ModMenu.State.numbers["qol.antiIdleInterval"] or 60, 5, 300)
+		if elapsed < interval then
+			return
+		end
+		elapsed = 0
+		if not sendActivity() then
+			stopAntiIdle("VirtualUser stopped responding; anti-idle disabled")
+			return
+		end
+		if not announced then
+			announced = true
+			ModMenu.Notify("Anti-Idle", string.format("Sending activity every %.0f second(s)", interval))
+		end
+	end)
+	table.insert(ModMenu.State.getConnections(ANTI_IDLE_ID), conn)
+	ModMenu.Notify("Anti-Idle", "Enabled (uses VirtualUser; no server-side bypass)")
+end
+
+-- ---------------------------------------------------------------------------
+-- Server info / navigation
+-- ---------------------------------------------------------------------------
+
+function Feature.jobId(): (boolean, string)
+	local ok, job = pcall(function()
+		return game.JobId
+	end)
+	if ok and type(job) == "string" and job ~= "" then
+		return true, job
+	end
+	return false, "JobId is unavailable in this session (Studio/single-player or server hides it)"
+end
+
+function Feature.serverInfo(): (boolean, string)
+	local parts: { string } = {}
+	local okPlace, placeId = pcall(function()
+		return game.PlaceId
+	end)
+	table.insert(parts, "PlaceId: " .. (if okPlace then tostring(placeId) else "unknown"))
+
+	local okJob, job = Feature.jobId()
+	table.insert(parts, "JobId: " .. (if okJob then job else "unavailable"))
+
+	local okVersion, version = pcall(function()
+		return game.PlaceVersion
+	end)
+	if okVersion and version ~= nil then
+		table.insert(parts, "PlaceVersion: " .. tostring(version))
+	end
+
+	local okCount, count = pcall(function()
+		return #Players:GetPlayers()
+	end)
+	if okCount then
+		table.insert(parts, "Players: " .. tostring(count))
+	end
+
+	local okName, gameName = pcall(function()
+		return game.Name
+	end)
+	if okName and type(gameName) == "string" and gameName ~= "" then
+		table.insert(parts, "Game: " .. gameName)
+	end
+	return true, table.concat(parts, " | ")
+end
+
+function Feature.copyJobId(): (boolean, string)
+	local ok, job = Feature.jobId()
+	if not ok then
+		return false, job
+	end
+	if everyClipboard then
+		pcall(everyClipboard, job)
+		return true, "Copied JobId: " .. job
+	end
+	return true, "JobId: " .. job .. " (clipboard unavailable)"
+end
+
+function Feature.joinJobId(raw: string?): (boolean, string)
+	if type(raw) ~= "string" then
+		return false, "JobId is required"
+	end
+	local job = trim(raw)
+	if job == "" then
+		return false, "JobId is required"
+	end
+	if #job > MAX_JOBID_LENGTH then
+		return false, "JobId is too long"
+	end
+	if not string.match(job, "^[%w%-_]+$") then
+		return false, "JobId contains invalid characters"
+	end
+	local lp = Players.LocalPlayer
+	if not lp then
+		return false, "No local player"
+	end
+	if not TeleportService then
+		return false, "TeleportService is unavailable"
+	end
+	local okPlace, placeId = pcall(function()
+		return game.PlaceId
+	end)
+	if not okPlace or not placeId then
+		return false, "PlaceId is unavailable"
+	end
+	local ok, err = pcall(function()
+		TeleportService:TeleportToPlaceInstance(placeId, job, lp)
+	end)
+	if not ok then
+		return false, "Join failed: " .. tostring(err)
+	end
+	return true, "Requested join to JobId " .. job
+end
+
+function Feature.serverHop(): (boolean, string)
+	local lp = Players.LocalPlayer
+	if not lp then
+		return false, "No local player"
+	end
+	if not TeleportService then
+		return false, "TeleportService is unavailable"
+	end
+	local okPlace, placeId = pcall(function()
+		return game.PlaceId
+	end)
+	if not okPlace or not placeId then
+		return false, "PlaceId is unavailable"
+	end
+	local ok, err = pcall(function()
+		TeleportService:Teleport(placeId, lp)
+	end)
+	if not ok then
+		return false, "Server hop failed: " .. tostring(err)
+	end
+	return true, "Requested a fresh server (Roblox chooses it; no player-count filtering is possible from the client)"
+end
+
+function Feature.cleanup()
+	ModMenu.State.clearConnections(ANTI_IDLE_ID)
+end
+end
 
 -- ===== src\features\protection.lua =====
+do
 --!strict
 -- features/protection.luau
 local S = ModMenu.Services
@@ -3218,6 +7586,7 @@ ModMenu.Features.Protection.playerGuard = function(enabled: boolean)
 	local nextScan = 0
 	local cooldownUntil = 0
 	local lastGrounded: Vector3? = nil
+	local lastRoot: BasePart? = nil
 
 	-- Any input counts as presence, including clicks on the menu itself
 	-- (gameProcessed is deliberately ignored here).
@@ -3230,6 +7599,16 @@ ModMenu.Features.Protection.playerGuard = function(enabled: boolean)
 	local conn = RunService.Heartbeat:Connect(function()
 		local r = root()
 		local h = hum()
+		-- Respawn / character replacement invalidates both the "last grounded"
+		-- position (old map spot, possibly far away) and the shared cooldown.
+		-- Reset them before any watchdog math so a new character is never
+		-- teleported back toward the old one's location.
+		if r ~= lastRoot then
+			lastRoot = r
+			lastGrounded = nil
+			cooldownUntil = 0
+			nextScan = 0
+		end
 		if r and h and h.FloorMaterial ~= Enum.Material.Air then
 			lastGrounded = r.Position -- last spot with solid ground underfoot
 		end
@@ -3318,10 +7697,19 @@ ModMenu.Features.Protection.guardTest = function()
 	guardTeleport(r, dest)
 	ModMenu.Notify("Player Guard", `Test escape from {threatName or "a player"}`)
 end
+end
 
 -- ===== src\features\interaction.lua =====
+do
 --!strict
 -- features/interaction.luau
+-- Auto Click Detectors / Auto Touch Parts.
+--
+-- The old loops rebuilt Workspace:GetDescendants() on every interval (which
+-- can be as low as 0.05s). They now share a small cache that is rebuilt at most
+-- once every CACHE_TTL seconds; the per-interval work only walks the cached
+-- list and skips destroyed entries.
+
 local S = ModMenu.Services
 local RunService = S.RunService
 local Workspace = S.Workspace
@@ -3329,6 +7717,36 @@ local Players = S.Players
 
 ModMenu.Features = ModMenu.Features or {}
 ModMenu.Features.Interaction = {}
+
+local CACHE_TTL = 3
+
+local clickDetectors: { any } = {}
+local touchTransmitters: { any } = {}
+local cacheBuiltAt = -math.huge
+
+local function clearCache()
+	cacheBuiltAt = -math.huge
+	table.clear(clickDetectors)
+	table.clear(touchTransmitters)
+end
+ModMenu.Features.Interaction.clearCache = clearCache
+
+local function refreshCache()
+	local now = os.clock()
+	if now - cacheBuiltAt < CACHE_TTL then
+		return
+	end
+	cacheBuiltAt = now
+	table.clear(clickDetectors)
+	table.clear(touchTransmitters)
+	for _, descendant in Workspace:GetDescendants() do
+		if descendant:IsA("ClickDetector") then
+			table.insert(clickDetectors, descendant)
+		elseif descendant:IsA("TouchTransmitter") then
+			table.insert(touchTransmitters, descendant)
+		end
+	end
+end
 
 local function root(): BasePart?
 	local lp = Players.LocalPlayer
@@ -3354,24 +7772,29 @@ end
 ModMenu.Features.Interaction.clickDetectorLoop = function(enabled: boolean)
 	local id = "interaction.clickDetectors"
 	ModMenu.State.clearConnections(id)
-	if not enabled then return end
+	if not enabled then
+		return
+	end
 	if type(fireclickdetector) ~= "function" then
 		disableToggle(id, "fireclickdetector")
 		return
 	end
+	clearCache()
 	local fire = fireclickdetector :: any
 	local acc = 0
 	local announced = false
 	local conn = RunService.Heartbeat:Connect(function(dt: number)
 		acc += dt
-		if acc < interval() then return end
+		if acc < interval() then
+			return
+		end
 		acc = 0
+		refreshCache()
 		local fired = 0
-		for _, d in Workspace:GetDescendants() do
-			if d:IsA("ClickDetector") then
+		for _, detector in clickDetectors do
+			if detector.Parent then
 				-- fireclickdetector(detector, distance: number?, clickOption?)
-				-- `distance` must be a number; passing a Vector3 threw/ignored it.
-				pcall(fire, d, 0)
+				pcall(fire, detector, 0)
 				fired += 1
 			end
 		end
@@ -3386,35 +7809,39 @@ end
 ModMenu.Features.Interaction.touchInterestLoop = function(enabled: boolean)
 	local id = "interaction.touch"
 	ModMenu.State.clearConnections(id)
-	if not enabled then return end
+	if not enabled then
+		return
+	end
 	if type(firetouchinterest) ~= "function" then
 		disableToggle(id, "firetouchinterest")
 		return
 	end
+	clearCache()
 	local fire = firetouchinterest :: any
 	local acc = 0
 	local announced = false
 	local conn = RunService.Heartbeat:Connect(function(dt: number)
 		acc += dt
-		if acc < interval() then return end
+		if acc < interval() then
+			return
+		end
 		acc = 0
+		refreshCache()
 		local r = root()
 		local lp = Players.LocalPlayer
 		local char = lp and lp.Character
 		local fired = 0
-		for _, d in Workspace:GetDescendants() do
-			if d:IsA("TouchTransmitter") then
-				local part = d.Parent
-				if not (part and part:IsA("BasePart")) then continue end
+		for _, transmitter in touchTransmitters do
+			local part = transmitter.Parent
+			if part and part:IsA("BasePart") then
 				-- Never fire touch events on our own character.
-				if char and (part == char or part:IsDescendantOf(char)) then continue end
-				local toucher = if r and r.Parent then r else part
-				-- Signature is (partBeingTouched, toucher, state). Passing the
-				-- root first fired Touched on ourselves, never on the target.
-				-- Direct pcall(fire, ...) avoids a fresh closure per part.
-				pcall(fire, part, toucher, 0) -- touch begin
-				pcall(fire, part, toucher, 1) -- touch end
-				fired += 1
+				if not (char and (part == char or part:IsDescendantOf(char))) then
+					local toucher = if r and r.Parent then r else part
+					-- Signature is (partBeingTouched, toucher, state).
+					pcall(fire, part, toucher, 0) -- touch begin
+					pcall(fire, part, toucher, 1) -- touch end
+					fired += 1
+				end
 			end
 		end
 		if not announced then
@@ -3424,8 +7851,10 @@ ModMenu.Features.Interaction.touchInterestLoop = function(enabled: boolean)
 	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
 end
+end
 
 -- ===== src\features\misc.lua =====
+do
 --!strict
 -- features/misc.luau
 local S = ModMenu.Services
@@ -3476,31 +7905,41 @@ ModMenu.Features.Misc.hideAllGuis = function(enabled: boolean)
 		table.clear(ModMenu.State.hiddenGuis)
 	end
 end
+end
 
 -- ===== src\features\dex.lua =====
+do
 --!strict
 -- features/dex.luau
 -- Toggleable Dex Explorer: loads the self-contained embedded build from the
--- repo on open, and destroys the ScreenGuis it creates on close.
+-- repo on open and destroys the GUIs it created on close.
 --
--- Dex parents several top-level ScreenGuis to one holder: the "MainMenu"
--- launcher, the "Intro" splash (self-destructs ~1s after load), the
--- Explorer/Properties "Window" guis, an UNNAMED side-panel gui, plus
--- lazily-created helpers ("Context", "BrickColor", "ExplorerSelections").
--- Names cannot cover all of them ("Window" is too generic to destroy blindly,
--- the side gui has no name), so on top of the name sweep every run records the
--- ScreenGuis that appeared under Dex's holder while it loaded (before/after
--- snapshot) and close() removes exactly those.
+-- Ownership rules (0.7.1 hardening):
+--   * Dex parents several top-level ScreenGuis to one holder: the "MainMenu"
+--     launcher, the "Intro" splash (self-destructs ~1s after load), the
+--     Explorer/Properties "Window" guis, an UNNAMED side-panel gui, plus
+--     lazily-created helpers ("Context", "BrickColor", "ExplorerSelections").
+--   * Names are far too generic to sweep globally ("Window", "Context" and
+--     "MainMenu" are common game GUIs), so we never call FindFirstChild(name,
+--     true) to find Dex GUIs.
+--   * Instead we snapshot the ScreenGuis under Dex's candidate containers
+--     immediately before loading, diff after the chunk ran, and adopt only the
+--     new GUIs that are parented to the holder that produced the "MainMenu"/
+--     "Intro" markers. Every adopted GUI is tagged with the
+--     "ModMenuDexOwned" attribute; later helpers created under that same
+--     holder are adopted through a ChildAdded listener.
+--   * Cleanup destroys tracked GUIs plus any GUI carrying our ownership tag
+--     (left by a crashed previous run). A game GUI that merely shares a name
+--     is never touched.
 local S = ModMenu.Services
 local Players = S.Players
 
 local DEX_URL = ModMenu.Config.repoBase .. "dex.lua"
 
--- Guis that identify "dex is open" plus helpers Dex creates lazily, after the
--- load snapshot was taken (context menu, colour picker, selection highlights).
--- Matching those by name on close is deliberate: the names are Dex-specific.
-local DEX_OPEN_MARKERS = { "MainMenu", "Intro" }
-local DEX_LAZY_GUIS = { "Context", "BrickColor", "ExplorerSelections" }
+-- The always-created markers are only used to DISCOVER the holder after a
+-- load; they are never matched recursively for deletion.
+local DEX_MARKERS = { "MainMenu", "Intro" }
+local OWNER_ATTRIBUTE = "ModMenuDexOwned"
 
 ModMenu.Features = ModMenu.Features or {}
 ModMenu.Features.Dex = {}
@@ -3509,9 +7948,11 @@ local dexLoaded = false
 local dexGen = 0
 local loading = false
 local pendingOpen = false
--- ScreenGuis created by the current run (snapshot diff), plus lazily-created
--- guis recorded by the name sweep below.
+-- ScreenGuis created by the current run (snapshot diff / holder ChildAdded).
 local trackedGuis: { [Instance]: boolean } = {}
+-- Holders that Dex itself parented GUIs to (gethui folder, CoreGui, PlayerGui).
+local ownedHolders: { [Instance]: boolean } = {}
+local holderConnections: { RBXScriptConnection } = {}
 
 local function candidateParents(): { Instance }
 	local parents: { Instance } = {}
@@ -3551,28 +7992,88 @@ local function collectScreenGuis(): { [Instance]: boolean }
 	return set
 end
 
-local function findGuisByName(names: { string }): { Instance }
-	local found: { Instance } = {}
+local function markOwned(gui: Instance)
+	trackedGuis[gui] = true
+	pcall(function()
+		gui:SetAttribute(OWNER_ATTRIBUTE, true)
+	end)
+end
+
+local function isOwned(gui: Instance): boolean
+	if trackedGuis[gui] then
+		return true
+	end
+	local ok, value = pcall(function()
+		return gui:GetAttribute(OWNER_ATTRIBUTE)
+	end)
+	return ok and value == true
+end
+
+-- Adopt GUIs left behind by a previous run that crashed before it could clean
+-- up. The attribute is our marker, so a foreign GUI with the same name is not
+-- adopted.
+local function adoptOwnedGuis()
 	for _, parent in candidateParents() do
-		for _, name in names do
-			local gui = parent:FindFirstChild(name, true)
-			if gui and gui:IsA("ScreenGui") then
-				table.insert(found, gui)
+		local ok, descendants = pcall(function() return parent:GetDescendants() end)
+		if ok then
+			for _, child in descendants do
+				if child:IsA("ScreenGui") and isOwned(child) then
+					trackedGuis[child] = true
+				end
 			end
 		end
 	end
-	return found
 end
 
--- Diff the holder's ScreenGuis around the load. Dex's holder is found via the
--- always-created markers, so unrelated guis that appear during the load are
--- ignored: only guis parented to that same holder are adopted.
+local function stopHolderTracking()
+	for _, conn in holderConnections do
+		pcall(function() conn:Disconnect() end)
+	end
+	table.clear(holderConnections)
+end
+
+local function playerGui(): Instance?
+	local lp = Players.LocalPlayer
+	return lp and lp:FindFirstChild("PlayerGui")
+end
+
+local function watchHolder(holder: Instance)
+	if ownedHolders[holder] then
+		return
+	end
+	-- PlayerGui is shared with the game: never adopt GUIs that appear there
+	-- after the load snapshot. The initial diff already owns Dex's GUIs when it
+	-- falls back to PlayerGui; lazy helpers are left to Dex's own lifecycle.
+	if holder == playerGui() then
+		return
+	end
+	ownedHolders[holder] = true
+	local ok, conn = pcall(function()
+		return holder.ChildAdded:Connect(function(child: Instance)
+			-- Dex creates its lazy helper GUIs after the load snapshot. Anything
+			-- new under Dex's own holder belongs to that run.
+			if not loading and not dexLoaded then
+				return
+			end
+			if child:IsA("ScreenGui") then
+				markOwned(child)
+			end
+		end)
+	end)
+	if ok and conn then
+		table.insert(holderConnections, conn)
+	end
+end
+
+-- Diff the holders' ScreenGuis around the load. The "MainMenu"/"Intro" markers
+-- tell us which holder belongs to Dex; only new GUIs under THAT holder are
+-- adopted, so unrelated GUIs that appear during the load are ignored.
 local function trackNewGuis(before: { [Instance]: boolean }): { Instance }
 	local after = collectScreenGuis()
 
 	local holder: Instance? = nil
 	for gui in after do
-		if not before[gui] and (gui.Name == "MainMenu" or gui.Name == "Intro") then
+		if not before[gui] and (gui.Name == DEX_MARKERS[1] or gui.Name == DEX_MARKERS[2]) then
 			holder = gui.Parent
 			break
 		end
@@ -3582,9 +8083,10 @@ local function trackNewGuis(before: { [Instance]: boolean }): { Instance }
 	if holder == nil then
 		return created
 	end
+	watchHolder(holder)
 	for gui in after do
 		if not before[gui] and gui.Parent == holder then
-			trackedGuis[gui] = true
+			markOwned(gui)
 			created[#created + 1] = gui
 		end
 	end
@@ -3598,33 +8100,39 @@ local function removeGuis(guis: { Instance })
 	end
 end
 
--- Tracked guis + the by-name sweep (covers lazily-created helpers and anything
--- left behind by a run that died before its snapshot was recorded).
+-- Tracked guis + attribute-adopted leftovers. No name sweep: only instances
+-- this module created (or a previous Dex run tagged) are destroyed.
 local function removeAllDexGuis()
 	local all: { Instance } = {}
 	for gui in trackedGuis do
 		all[#all + 1] = gui
 	end
 	table.clear(trackedGuis)
-
-	local names = table.clone(DEX_OPEN_MARKERS)
-	for _, name in DEX_LAZY_GUIS do
-		names[#names + 1] = name
-	end
-	for _, gui in findGuisByName(names) do
+	stopHolderTracking()
+	table.clear(ownedHolders)
+	adoptOwnedGuis()
+	for gui in trackedGuis do
 		all[#all + 1] = gui
 	end
-
+	table.clear(trackedGuis)
 	removeGuis(all)
 end
 
 ModMenu.Features.Dex.isOpen = function(): boolean
+	adoptOwnedGuis()
 	for gui in trackedGuis do
 		if gui.Parent ~= nil then
 			return true
 		end
 	end
-	return #findGuisByName(DEX_OPEN_MARKERS) > 0
+	return false
+end
+
+local function clearDexToggle()
+	local Actions = ModMenu.Actions
+	if Actions and type(Actions.clearToggle) == "function" then
+		pcall(Actions.clearToggle, "utility.dex")
+	end
 end
 
 ModMenu.Features.Dex.close = function()
@@ -3672,6 +8180,7 @@ requestLoad = function()
 		if gen ~= dexGen then
 			-- Superseded (or toggled off) while the payload was still loading.
 			removeGuis(created)
+			dexLoaded = false
 		elseif ok then
 			dexLoaded = true
 			ModMenu.Notify("Dex Explorer", "Opened.")
@@ -3679,6 +8188,8 @@ requestLoad = function()
 			-- A failed load can leave the "Intro" splash on screen; remove
 			-- everything this run created instead of stranding it.
 			removeGuis(created)
+			dexLoaded = false
+			clearDexToggle()
 			ModMenu.Notify("Dex Explorer", "Failed to load: " .. tostring(err))
 		end
 
@@ -3702,25 +8213,40 @@ ModMenu.Features.Dex.toggle = function(state: boolean)
 		ModMenu.Notify("Dex Explorer", "Closed.")
 	end
 end
+end
 
 -- ===== src\features\reviz.lua =====
+do
 --!strict
 -- features/reviz.luau
--- Toggleable SakuraVibes999's Reviz Admin: fetches the script from the repo on enable and runs
--- it through loadstring, then calls the unload hook the script exposes
--- (getgenv().RevizAdminUnload) on disable. The script is reload-safe: running
--- it again unloads the previous run, so activating twice never stacks bars.
+-- Toggleable SakuraVibes999's Reviz Admin: fetches the script from the repo on
+-- enable and runs it through loadstring, then calls the unload hook the script
+-- exposes (getgenv().RevizAdminUnload) on disable. The script is reload-safe:
+-- running it again unloads the previous run, so activating twice never stacks
+-- bars.
+--
+-- Ownership hardening (0.7.1): the payload creates generically named GUIs
+-- ("RevizAdmin", "RevizAdminCMDS", "RevizAdminIntro" - but also intros and
+-- command bars with names games commonly use). We never destroy by recursive
+-- name lookup. A before/after snapshot of the candidate containers is diffed
+-- after the chunk runs; only NEW top-level GUIs are adopted and tagged with
+-- "ModMenuRevizOwned". Later runs adopt the tag, never a foreign name match.
+-- Loads are serialized with a loading/pending flag like Dex, so two slow
+-- fetches cannot destroy each other's GUIs.
 local S = ModMenu.Services
 local Players = S.Players
 
 local REVIZ_URL = ModMenu.Config.repoBase .. "reviz.lua"
-local REVIZ_GUI_NAMES = { "RevizAdmin", "RevizAdminCMDS", "RevizAdminIntro" }
+local OWNER_ATTRIBUTE = "ModMenuRevizOwned"
 
 ModMenu.Features = ModMenu.Features or {}
 ModMenu.Features.Reviz = {}
 
 local revizLoaded = false
 local revizGen = 0
+local loading = false
+local pendingOpen = false
+local trackedGuis: { [Instance]: boolean } = {}
 
 local function candidateParents(): { Instance }
 	local parents: { Instance } = {}
@@ -3744,25 +8270,99 @@ local function candidateParents(): { Instance }
 	return parents
 end
 
-local function findGuis(): { Instance }
-	local found: { Instance } = {}
+-- Every GUI object currently under the candidate containers. The snapshot is
+-- what makes cleanup name-independent: a pre-existing game GUI is in `before`
+-- and can never be adopted.
+local function collectGuis(): { [Instance]: boolean }
+	local set: { [Instance]: boolean } = {}
 	for _, parent in candidateParents() do
-		for _, name in REVIZ_GUI_NAMES do
-			local g = parent:FindFirstChild(name, true)
-			if g and (g:IsA("ScreenGui") or g:IsA("GuiObject")) then
-				table.insert(found, g)
+		local ok, descendants = pcall(function() return parent:GetDescendants() end)
+		if ok then
+			for _, child in descendants do
+				if child:IsA("ScreenGui") or child:IsA("GuiObject") then
+					set[child] = true
+				end
 			end
 		end
 	end
-	return found
+	return set
+end
+
+local function isOwned(gui: Instance): boolean
+	if trackedGuis[gui] then
+		return true
+	end
+	local ok, value = pcall(function()
+		return gui:GetAttribute(OWNER_ATTRIBUTE)
+	end)
+	if ok and value == true then
+		return true
+	end
+	-- The payload tags every ScreenGui it creates ("RevizOwned"). Recognising
+	-- that marker lets cleanup adopt helpers created after the load snapshot.
+	local okPayload, payloadValue = pcall(function()
+		return gui:GetAttribute("RevizOwned")
+	end)
+	return okPayload and payloadValue == true
+end
+
+local function markOwned(gui: Instance)
+	trackedGuis[gui] = true
+	pcall(function()
+		gui:SetAttribute(OWNER_ATTRIBUTE, true)
+	end)
+end
+
+local function adoptOwnedGuis()
+	for _, parent in candidateParents() do
+		local ok, descendants = pcall(function() return parent:GetDescendants() end)
+		if ok then
+			for _, child in descendants do
+				if (child:IsA("ScreenGui") or child:IsA("GuiObject")) and isOwned(child) then
+					trackedGuis[child] = true
+				end
+			end
+		end
+	end
+end
+
+-- Adopt only GUIs that did not exist before the load and are parented directly
+-- to one of the candidate containers (the payload's top-level bars).
+local function trackNewGuis(before: { [Instance]: boolean }): { Instance }
+	local created: { Instance } = {}
+	local candidates: { [Instance]: boolean } = {}
+	for _, parent in candidateParents() do
+		candidates[parent] = true
+	end
+	local after = collectGuis()
+	for gui in after do
+		if not before[gui] and (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) and candidates[gui.Parent] then
+			markOwned(gui)
+			created[#created + 1] = gui
+		end
+	end
+	return created
+end
+
+local function removeGuis(guis: { Instance })
+	for _, gui in guis do
+		trackedGuis[gui] = nil
+		pcall(function() gui:Destroy() end)
+	end
 end
 
 ModMenu.Features.Reviz.isOpen = function(): boolean
-	return #findGuis() > 0
+	adoptOwnedGuis()
+	for gui in trackedGuis do
+		if gui.Parent ~= nil then
+			return true
+		end
+	end
+	return false
 end
 
--- Call the script's own unload hook (stored in getgenv/_G) and, as a fallback,
--- destroy any GUIs it left behind.
+-- Call the script's own unload hook (stored in getgenv/_G) and destroy only
+-- the GUIs this module adopted.
 local function unloadExisting()
 	local hook
 	-- The payload writes the hook to _G (and getgenv). Real's getgenv() views are
@@ -3779,25 +8379,48 @@ local function unloadExisting()
 	if type(hook) == "function" then
 		pcall(hook)
 	end
-	for _, gui in findGuis() do
-		pcall(function() gui:Destroy() end)
+	adoptOwnedGuis()
+	local all: { Instance } = {}
+	for gui in trackedGuis do
+		all[#all + 1] = gui
 	end
-	revizGen += 1
+	table.clear(trackedGuis)
+	removeGuis(all)
 	revizLoaded = false
 end
 
+local function clearRevizToggle()
+	local Actions = ModMenu.Actions
+	if Actions and type(Actions.clearToggle) == "function" then
+		pcall(Actions.clearToggle, "utility.reviz")
+	end
+end
+
 ModMenu.Features.Reviz.close = function()
+	pendingOpen = false
+	revizGen += 1
 	unloadExisting()
 	ModMenu.Notify("SakuraVibes999's Reviz Admin", "Closed.")
 end
 
-ModMenu.Features.Reviz.open = function()
+local requestOpen: () -> ()
+
+requestOpen = function()
 	if revizLoaded and ModMenu.Features.Reviz.isOpen() then
 		return -- already running; avoid stacking a second copy
 	end
-	unloadExisting() -- also bumps revizGen
+
+	revizGen += 1
+	unloadExisting()
+	if loading then
+		pendingOpen = true
+		return
+	end
+
+	loading = true
 	local gen = revizGen
 	task.spawn(function()
+		local before = collectGuis()
 		local ok, err = pcall(function()
 			local source = game:HttpGet(REVIZ_URL, true)
 			local chunk = loadstring(source)
@@ -3806,32 +8429,44 @@ ModMenu.Features.Reviz.open = function()
 			end
 			chunk()
 		end)
+		local created = trackNewGuis(before)
+		loading = false
+
 		if gen ~= revizGen then
-			-- Toggled off while the payload was still loading: undo it now.
-			if ok then
-				for _, gui in findGuis() do
-					pcall(function() gui:Destroy() end)
-				end
-			end
+			-- Toggled off while the payload was still loading: undo only the
+			-- GUIs this generation created.
+			removeGuis(created)
 			revizLoaded = false
-			return
-		end
-		if ok then
+		elseif not ok then
+			removeGuis(created)
+			revizLoaded = false
+			clearRevizToggle()
+			warn("[ModMenu] Reviz load failed: " .. tostring(err))
+			ModMenu.Notify("SakuraVibes999's Reviz Admin", "Failed to load: " .. tostring(err))
+		else
 			revizLoaded = true
 			-- A finished chunk with no GUI means it ran but could not parent its
-			-- ScreenGui anywhere. Never let that be silent.
+			-- ScreenGui anywhere. Treat it as a failure and clear the toggle.
 			if ModMenu.Features.Reviz.isOpen() then
 				ModMenu.Notify("SakuraVibes999's Reviz Admin", "Loaded. Press ; for the command bar.")
 			else
+				removeGuis(created)
+				revizLoaded = false
+				clearRevizToggle()
 				warn("[ModMenu] reviz.lua ran but no RevizAdmin GUI was found")
-				ModMenu.Notify("SakuraVibes999's Reviz Admin", "Ran, but no command bar appeared (see console).")
+				ModMenu.Notify("SakuraVibes999's Reviz Admin", "Failed: no command bar appeared (see console).")
 			end
-		else
-			revizLoaded = false
-			warn("[ModMenu] Reviz load failed: " .. tostring(err))
-			ModMenu.Notify("SakuraVibes999's Reviz Admin", "Failed to load: " .. tostring(err))
+		end
+
+		if pendingOpen then
+			pendingOpen = false
+			requestOpen()
 		end
 	end)
+end
+
+ModMenu.Features.Reviz.open = function()
+	requestOpen()
 end
 
 -- Toggle entry point: pass true to load, false to unload.
@@ -3843,28 +8478,41 @@ ModMenu.Features.Reviz.toggle = function(state: boolean)
 	end
 end
 
--- A re-executed menu may leave a previous SakuraVibes999's Reviz running; clean it up on load.
--- init.luau re-activates it afterwards if the saved toggle is on.
+-- A re-executed menu may leave a previous SakuraVibes999's Reviz running; clean
+-- it up on load. init.luau re-activates it afterwards if the saved toggle is on.
 unloadExisting()
+end
 
 -- ===== src\features\shattervast.lua =====
+do
 --!strict
 -- features/shattervast.luau
--- Toggleable Grac3Haz3Lion's ShatterVast Admin: fetches the improved script from the repo on
--- enable and runs it through loadstring, then calls the unload hook the script
--- exposes (getgenv().ShatterVastUnload) on disable. The script unloads any
--- previous run before loading, so activating it never stacks command bars.
+-- Toggleable Grac3Haz3Lion's ShatterVast Admin: fetches the improved script
+-- from the repo on enable and runs it through loadstring, then calls the unload
+-- hook the script exposes (getgenv().ShatterVastUnload) on disable. The script
+-- unloads any previous run before loading, so activating it never stacks
+-- command bars.
+--
+-- Ownership hardening (0.7.1): ShatterVast's own GUI names ("CommandBar",
+-- "Notification", "Intro", "InfoGUIv2") are extremely common in games, so a
+-- recursive name sweep is unsafe. We snapshot the candidate containers before
+-- the load, diff afterwards, adopt only new top-level GUIs, tag them with
+-- "ModMenuShatterVastOwned", and later adopt that tag instead of names.
+-- Concurrent loads are serialized with a loading/pending flag.
 local S = ModMenu.Services
 local Players = S.Players
 
 local SHATTERVAST_URL = ModMenu.Config.repoBase .. "shattervast.lua"
-local SHATTERVAST_GUI_NAMES = { "CommandBar", "CMDS_GUI_V2", "ChatLogsv2", "Notification", "Intro", "InfoGUIv2" }
+local OWNER_ATTRIBUTE = "ModMenuShatterVastOwned"
 
 ModMenu.Features = ModMenu.Features or {}
 ModMenu.Features.Shattervast = {}
 
 local shattervastLoaded = false
 local shattervastGen = 0
+local loading = false
+local pendingOpen = false
+local trackedGuis: { [Instance]: boolean } = {}
 
 local function candidateParents(): { Instance }
 	local parents: { Instance } = {}
@@ -3875,7 +8523,7 @@ local function candidateParents(): { Instance }
 		end
 	end
 	local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
-	if okCore then
+	if okCore and coreGui then
 		table.insert(parents, coreGui)
 	end
 	local lp = Players.LocalPlayer
@@ -3888,25 +8536,93 @@ local function candidateParents(): { Instance }
 	return parents
 end
 
-local function findGuis(): { Instance }
-	local found: { Instance } = {}
+local function collectGuis(): { [Instance]: boolean }
+	local set: { [Instance]: boolean } = {}
 	for _, parent in candidateParents() do
-		for _, name in SHATTERVAST_GUI_NAMES do
-			local g = parent:FindFirstChild(name, true)
-			if g and (g:IsA("ScreenGui") or g:IsA("GuiObject")) then
-				table.insert(found, g)
+		local ok, descendants = pcall(function() return parent:GetDescendants() end)
+		if ok then
+			for _, child in descendants do
+				if child:IsA("ScreenGui") or child:IsA("GuiObject") then
+					set[child] = true
+				end
 			end
 		end
 	end
-	return found
+	return set
+end
+
+local function isOwned(gui: Instance): boolean
+	if trackedGuis[gui] then
+		return true
+	end
+	local ok, value = pcall(function()
+		return gui:GetAttribute(OWNER_ATTRIBUTE)
+	end)
+	if ok and value == true then
+		return true
+	end
+	-- The payload tags every ScreenGui it creates ("ShatterVastOwned"),
+	-- including notifications/intros created after the load snapshot.
+	local okPayload, payloadValue = pcall(function()
+		return gui:GetAttribute("ShatterVastOwned")
+	end)
+	return okPayload and payloadValue == true
+end
+
+local function markOwned(gui: Instance)
+	trackedGuis[gui] = true
+	pcall(function()
+		gui:SetAttribute(OWNER_ATTRIBUTE, true)
+	end)
+end
+
+local function adoptOwnedGuis()
+	for _, parent in candidateParents() do
+		local ok, descendants = pcall(function() return parent:GetDescendants() end)
+		if ok then
+			for _, child in descendants do
+				if (child:IsA("ScreenGui") or child:IsA("GuiObject")) and isOwned(child) then
+					trackedGuis[child] = true
+				end
+			end
+		end
+	end
+end
+
+local function trackNewGuis(before: { [Instance]: boolean }): { Instance }
+	local created: { Instance } = {}
+	local candidates: { [Instance]: boolean } = {}
+	for _, parent in candidateParents() do
+		candidates[parent] = true
+	end
+	local after = collectGuis()
+	for gui in after do
+		if not before[gui] and (gui:IsA("ScreenGui") or gui:IsA("GuiObject")) and candidates[gui.Parent] then
+			markOwned(gui)
+			created[#created + 1] = gui
+		end
+	end
+	return created
+end
+
+local function removeGuis(guis: { Instance })
+	for _, gui in guis do
+		trackedGuis[gui] = nil
+		pcall(function() gui:Destroy() end)
+	end
 end
 
 ModMenu.Features.Shattervast.isOpen = function(): boolean
-	return #findGuis() > 0
+	adoptOwnedGuis()
+	for gui in trackedGuis do
+		if gui.Parent ~= nil then
+			return true
+		end
+	end
+	return false
 end
 
--- Call the script's own unload hook (stored in getgenv/_G) and, as a fallback,
--- destroy any GUIs it left behind.
+-- Call the script's own unload hook (getgenv/_G) and destroy only adopted GUIs.
 local function unloadExisting()
 	local hook
 	local okEnv, env = pcall(function() return getgenv() end)
@@ -3919,25 +8635,48 @@ local function unloadExisting()
 	if type(hook) == "function" then
 		pcall(hook)
 	end
-	for _, gui in findGuis() do
-		pcall(function() gui:Destroy() end)
+	adoptOwnedGuis()
+	local all: { Instance } = {}
+	for gui in trackedGuis do
+		all[#all + 1] = gui
 	end
-	shattervastGen += 1
+	table.clear(trackedGuis)
+	removeGuis(all)
 	shattervastLoaded = false
 end
 
+local function clearShattervastToggle()
+	local Actions = ModMenu.Actions
+	if Actions and type(Actions.clearToggle) == "function" then
+		pcall(Actions.clearToggle, "utility.shattervast")
+	end
+end
+
 ModMenu.Features.Shattervast.close = function()
+	pendingOpen = false
+	shattervastGen += 1
 	unloadExisting()
 	ModMenu.Notify("Grac3Haz3Lion's ShatterVast Admin", "Closed.")
 end
 
-ModMenu.Features.Shattervast.open = function()
+local requestOpen: () -> ()
+
+requestOpen = function()
 	if shattervastLoaded and ModMenu.Features.Shattervast.isOpen() then
 		return -- already running; avoid stacking a second copy
 	end
-	unloadExisting() -- also bumps shattervastGen
+
+	shattervastGen += 1
+	unloadExisting()
+	if loading then
+		pendingOpen = true
+		return
+	end
+
+	loading = true
 	local gen = shattervastGen
 	task.spawn(function()
+		local before = collectGuis()
 		local ok, err = pcall(function()
 			local source = game:HttpGet(SHATTERVAST_URL, true)
 			local chunk = loadstring(source)
@@ -3946,24 +8685,40 @@ ModMenu.Features.Shattervast.open = function()
 			end
 			chunk()
 		end)
+		local created = trackNewGuis(before)
+		loading = false
+
 		if gen ~= shattervastGen then
-			-- Toggled off while the payload was still loading: undo it now.
-			if ok then
-				for _, gui in findGuis() do
-					pcall(function() gui:Destroy() end)
-				end
-			end
+			removeGuis(created)
 			shattervastLoaded = false
-			return
-		end
-		if ok then
+		elseif not ok then
+			removeGuis(created)
+			shattervastLoaded = false
+			clearShattervastToggle()
+			warn("[ModMenu] ShatterVast load failed: " .. tostring(err))
+			ModMenu.Notify("Grac3Haz3Lion's ShatterVast Admin", "Failed to load: " .. tostring(err))
+		elseif not ModMenu.Features.Shattervast.isOpen() then
+			-- Ran, but nothing appeared: clear the toggle instead of leaving a
+			-- permanently "on" switch with no UI.
+			removeGuis(created)
+			shattervastLoaded = false
+			clearShattervastToggle()
+			warn("[ModMenu] shattervast.lua ran but no GUI was found")
+			ModMenu.Notify("Grac3Haz3Lion's ShatterVast Admin", "Failed: no command bar appeared (see console).")
+		else
 			shattervastLoaded = true
 			ModMenu.Notify("Grac3Haz3Lion's ShatterVast Admin", "Loaded. Press ; for the command bar.")
-		else
-			shattervastLoaded = false
-			ModMenu.Notify("Grac3Haz3Lion's ShatterVast Admin", "Failed to load: " .. tostring(err))
+		end
+
+		if pendingOpen then
+			pendingOpen = false
+			requestOpen()
 		end
 	end)
+end
+
+ModMenu.Features.Shattervast.open = function()
+	requestOpen()
 end
 
 -- Toggle entry point: pass true to load, false to unload.
@@ -3975,26 +8730,866 @@ ModMenu.Features.Shattervast.toggle = function(state: boolean)
 	end
 end
 
--- A re-executed menu may leave a previous Grac3Haz3Lion's ShatterVast running; clean it up on load.
--- init.luau re-activates it afterwards if the saved toggle is on.
+-- A re-executed menu may leave a previous Grac3Haz3Lion's ShatterVast running;
+-- clean it up on load. init.luau re-activates it afterwards if the toggle is on.
 unloadExisting()
+end
+
+-- ===== src\features\commandset.lua =====
+do
+--!strict
+-- features/commandset.luau
+-- Registers every menu feature with the command registry, including familiar
+-- Infinite Yield style aliases. Handlers reuse the same feature functions and
+-- Actions state hub the widgets use, so a command and a click stay in sync.
+--
+-- No handler evaluates Lua; each one resolves a specific feature function.
+
+local F = ModMenu.Features
+local A = ModMenu.Actions
+local C = ModMenu.Commands
+local S = ModMenu.Services
+
+-- Robust partial-name resolution: exact Name/DisplayName first, then a unique
+-- prefix/substring. Ambiguous queries return an error listing the candidates
+-- instead of silently picking the first player.
+local function findPlayer(query: string?): (Player?, string?)
+	return ModMenu.Players.resolve(query, S.Players:GetPlayers(), S.Players.LocalPlayer)
+end
+
+local function rootPart(): BasePart?
+	local lp = S.Players.LocalPlayer
+	local char = lp and lp.Character
+	return if char then char:FindFirstChild("HumanoidRootPart") :: BasePart? else nil
+end
+
+-- Same bypass window the menu's own teleports use, so Anti-Teleport never
+-- reverts a command teleport.
+local function bypass(seconds: number?)
+	local protection = F.Protection
+	if protection and type(protection.bypass) == "function" then
+		pcall(protection.bypass, seconds or 1)
+	end
+end
+
+local function teleportTo(position: Vector3, what: string): (boolean, string)
+	local root = rootPart()
+	if not root then
+		return false, "No character to teleport"
+	end
+	bypass(1)
+	root.CFrame = CFrame.new(position)
+	return true, "Teleported to " .. what
+end
+
+local function regToggle(name: string, id: string, label: string, description: string, aliases: { string }?, group: string?)
+	C.register({
+		name = name,
+		aliases = aliases or {},
+		group = group or "Features",
+		description = description,
+		usage = name .. " [on|off]",
+		args = { { name = "state", type = "boolean", required = false, default = true } },
+		run = function(ctx: any): (boolean, string)
+			local value = ctx.args.state ~= false
+			A.setToggle(id, value)
+			-- Some features disable themselves when the executor lacks a
+			-- capability (anti-idle, click/touch loops). Report the real state
+			-- instead of claiming ON after it switched itself back off.
+			if A.getToggle(id) ~= value then
+				return false, string.format("%s could not be enabled (see notification)", label)
+			end
+			return true, string.format("%s %s", label, if value then "ON" else "OFF")
+		end,
+	})
+end
+
+local function regNumber(name: string, id: string, label: string, description: string, min: number, max: number, aliases: { string }?, group: string?)
+	C.register({
+		name = name,
+		aliases = aliases or {},
+		group = group or "Features",
+		description = description,
+		usage = string.format("%s <%g-%g>", name, min, max),
+		args = { { name = "value", type = "number", required = true, min = min, max = max } },
+		run = function(ctx: any): (boolean, string)
+			local ok, value = A.setNumber(id, ctx.args.value)
+			if not ok then
+				return false, "Invalid value for " .. label
+			end
+			return true, string.format("%s = %g", label, value)
+		end,
+	})
+end
+
+-- ---------------------------------------------------------------------------
+-- Movement
+-- ---------------------------------------------------------------------------
+
+regToggle("fly", "movement.fly", "Fly", "Camera-relative flight (WASD, Space/Shift for altitude).", { "flight" }, "Movement")
+regToggle("noclip", "movement.noclip", "Noclip", "Disable collision on your character parts.", { "clip" }, "Movement")
+regToggle("float", "movement.float", "Float Platform", "Hover in place with a BodyPosition.", { "floatplatform" }, "Movement")
+regToggle("clicktp", "utility.clickTP", "Click Teleport", "Teleport to the part under your cursor on click.", { "clickteleport" }, "Movement")
+regNumber("speed", "player.walkspeed", "WalkSpeed", "Set your Humanoid WalkSpeed.", 0, 200, { "ws", "walkspeed" }, "Movement")
+regNumber("jump", "player.jumppower", "JumpPower", "Set your Humanoid JumpPower (forces power mode).", 0, 200, { "jp", "jumppower" }, "Movement")
+regNumber("gravity", "player.gravity", "Gravity", "Set Workspace.Gravity.", 0, 300, { "grav" }, "Movement")
+regNumber("hipheight", "character.hipHeight", "HipHeight", "Set your Humanoid HipHeight.", 0, 10, { "hh" }, "Movement")
+regNumber("flyspeed", "movement.flySpeed", "Fly Speed", "Set the Fly velocity.", 10, 250, { "fs" }, "Movement")
+
+C.register({
+	name = "resetmovement",
+	aliases = { "rm", "resetmove" },
+	group = "Movement",
+	description = "Restore WalkSpeed/JumpPower/HipHeight/Gravity and clear touched sliders.",
+	usage = "resetmovement",
+	run = function(): (boolean, string)
+		F.Movement.resetMovement()
+		return true, "Movement restored"
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Visual / World
+-- ---------------------------------------------------------------------------
+
+regToggle("fullbright", "visual.fullbright", "Fullbright", "Brightness 2, shadows off, clear fog.", { "fb" }, "Visual")
+regToggle("fog", "visual.removeFog", "Remove Fog", "Remove distance fog (Lighting state is shared with Fullbright/Anti-Lag).", { "removefog", "rf" }, "Visual")
+regToggle("esp", "visual.esp", "Player ESP", "Highlight other players.", { "highlights" }, "Visual")
+regToggle("espoutline", "visual.espOutline", "ESP Outline", "Draw the ESP outline (off keeps only the fill).", {}, "Visual")
+regToggle("espteam", "visual.espTeamCheck", "ESP Team Check", "Hide ESP for players on your own team.", { "teamcheck" }, "Visual")
+regToggle("espnames", "visual.espNames", "ESP Names", "Show player names above ESP targets.", { "espname" }, "Visual")
+regToggle("esphealth", "visual.espHealth", "ESP Health", "Show target health above ESP targets.", {}, "Visual")
+regToggle("espdistlabel", "visual.espDistance", "ESP Distance Label", "Show distance in studs above ESP targets.", { "esplabeldistance" }, "Visual")
+regNumber("espdist", "visual.espMaxDistance", "ESP Max Distance", "Only draw ESP within this distance (0 = unlimited).", 0, 5000, { "espdistance", "espdrawdistance" }, "Visual")
+regNumber("espfill", "visual.espFillTransparency", "ESP Fill Transparency", "Highlight fill transparency (0 = solid, 1 = invisible).", 0, 1, { "espfilltransparency" }, "Visual")
+regNumber("fov", "visual.fov", "Field of View", "Set the camera FieldOfView.", 40, 120, { "fieldofview" }, "Visual")
+regNumber("clocktime", "visual.clock", "Clock Time", "Set Lighting.ClockTime (Fullbright overrides while on).", 0, 24, { "clock" }, "Visual")
+regToggle("antilag", "world.antiLag", "Anti-Lag", "Drop rendering quality and share the clear-fog Lighting state.", { "lowgraphics", "lag" }, "World")
+regToggle("antiidle", "qol.antiIdle", "Anti-Idle", "Send periodic VirtualUser activity so the server idle kick never fires.", { "idle" }, "World")
+regNumber("antiidleinterval", "qol.antiIdleInterval", "Anti-Idle Interval", "Seconds between anti-idle activity pulses.", 5, 300, { "idleinterval" }, "World")
+
+C.register({
+	name = "rejoin",
+	aliases = { "rj" },
+	group = "World",
+	description = "Rejoin the current server (queues the loader when the executor supports it).",
+	usage = "rejoin",
+	run = function(): (boolean, string)
+		return F.Teleport.rejoin()
+	end,
+})
+
+C.register({
+	name = "jobid",
+	aliases = { "serverid", "getjobid" },
+	group = "World",
+	description = "Show the current server JobId.",
+	usage = "jobid",
+	run = function(): (boolean, string)
+		return F.QoL.jobId()
+	end,
+})
+
+C.register({
+	name = "serverinfo",
+	aliases = { "server" },
+	group = "World",
+	description = "Show PlaceId, JobId, place version and player count.",
+	usage = "serverinfo",
+	run = function(): (boolean, string)
+		return F.QoL.serverInfo()
+	end,
+})
+
+C.register({
+	name = "copyjobid",
+	aliases = { "copyserverid", "copyjob" },
+	group = "World",
+	description = "Copy the current JobId to the clipboard.",
+	usage = "copyjobid",
+	run = function(): (boolean, string)
+		return F.QoL.copyJobId()
+	end,
+})
+
+C.register({
+	name = "joinserver",
+	aliases = { "joinjobid", "join" },
+	group = "World",
+	description = "Join a specific server JobId using TeleportService.",
+	usage = "joinserver <jobId>",
+	args = { { name = "jobId", type = "string", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.QoL.joinJobId(ctx.args.jobId)
+	end,
+})
+
+C.register({
+	name = "hop",
+	aliases = { "serverhop" },
+	group = "World",
+	description = "Ask Roblox for a fresh server of this place (no low-player filtering).",
+	usage = "hop",
+	run = function(): (boolean, string)
+		return F.QoL.serverHop()
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Character
+-- ---------------------------------------------------------------------------
+
+regToggle("invisible", "character.invisible", "Invisible", "Hide every character part plus name/health display.", { "invis" }, "Character")
+regToggle("platformstand", "character.platformStand", "Platform Stand", "Set Humanoid.PlatformStand.", { "pstand" }, "Character")
+regToggle("nolimbs", "character.nolimbs", "No Limbs", "Hide all limbs without breaking Motor6Ds.", {}, "Character")
+regToggle("noarms", "character.noarms", "No Arms", "Hide arm parts.", {}, "Character")
+regToggle("nolegs", "character.nolegs", "No Legs", "Hide leg parts.", {}, "Character")
+regToggle("blockhats", "character.blockHats", "Block Hats", "Hide accessories (classic meshes and modern MeshParts).", { "hats" }, "Character")
+
+C.register({
+	name = "view",
+	aliases = { "spectate" },
+	group = "Character",
+	description = "Point the camera at another player (partial names allowed).",
+	usage = "view <player>",
+	args = { { name = "player", type = "rest", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.PlayerUtil.view(ctx.args.player)
+	end,
+})
+
+C.register({
+	name = "unview",
+	aliases = { "stopspectate" },
+	group = "Character",
+	description = "Return the camera to your own character.",
+	usage = "unview",
+	run = function(): (boolean, string)
+		return F.PlayerUtil.unview()
+	end,
+})
+
+C.register({
+	name = "follow",
+	aliases = { "track" },
+	group = "Character",
+	description = "Follow a player with the camera; stops when they leave or you unfollow.",
+	usage = "follow <player>",
+	args = { { name = "player", type = "rest", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.PlayerUtil.follow(ctx.args.player)
+	end,
+})
+
+C.register({
+	name = "unfollow",
+	aliases = { "nofollow", "stopfollow" },
+	group = "Character",
+	description = "Stop following and restore your own camera.",
+	usage = "unfollow",
+	run = function(): (boolean, string)
+		return F.PlayerUtil.unfollow(true)
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Protection
+-- ---------------------------------------------------------------------------
+
+regToggle("antifling", "protection.antiFling", "Anti-Fling", "Zero runaway velocity and snap back to the last safe pose.", { "afl" }, "Protection")
+regToggle("antiteleport", "protection.antiTeleport", "Anti-Teleport", "Revert single-frame moves larger than the threshold.", { "atl" }, "Protection")
+regToggle("playerguard", "protection.playerGuard", "Player Guard", "Escape nearby players while AFK (raycast-validated destinations).", { "guard" }, "Protection")
+regNumber("flingthreshold", "protection.flingThreshold", "Fling Threshold", "Linear velocity above this is treated as a fling.", 50, 5000, { "flingthresh" }, "Protection")
+regNumber("tpmax", "protection.tpMaxStuds", "Teleport Threshold", "Max studs moved per frame before Anti-Teleport reverts.", 5, 500, { "teleportmax" }, "Protection")
+regNumber("guardafk", "protection.guardAfk", "Guard AFK Time", "Seconds without input before Player Guard treats you as AFK.", 5, 300, {}, "Protection")
+regNumber("guardradius", "protection.guardRadius", "Guard Radius", "Player Guard detection range in studs.", 5, 200, {}, "Protection")
+regNumber("guardescape", "protection.guardEscape", "Guard Escape Distance", "Player Guard escape distance in studs.", 25, 1000, {}, "Protection")
+
+C.register({
+	name = "guardmode",
+	group = "Protection",
+	description = "Set Player Guard's trigger (AFK Only or Always).",
+	usage = "guardmode <AFK Only|Always>",
+	args = { { name = "mode", type = "choice", required = true, choices = { "AFK Only", "Always" } } },
+	run = function(ctx: any): (boolean, string)
+		local ok, value = A.setString("protection.guardMode", ctx.args.mode)
+		if not ok then
+			return false, tostring(value)
+		end
+		return true, "Player Guard trigger: " .. value
+	end,
+})
+
+C.register({
+	name = "guardtest",
+	group = "Protection",
+	description = "Run one Player Guard escape toward the nearest player.",
+	usage = "guardtest",
+	run = function(): (boolean, string)
+		F.Protection.guardTest()
+		return true, "Guard test triggered"
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Teleport
+-- ---------------------------------------------------------------------------
+
+C.register({
+	name = "spawn",
+	aliases = { "tpspawn" },
+	group = "Teleport",
+	description = "Teleport to the nearest SpawnLocation.",
+	usage = "spawn",
+	run = function(): (boolean, string)
+		F.Teleport.toSpawn()
+		return true, "Teleporting to spawn..."
+	end,
+})
+
+C.register({
+	name = "copypos",
+	aliases = { "copyposition", "pos" },
+	group = "Teleport",
+	description = "Copy your current position to the clipboard (or print it).",
+	usage = "copypos",
+	run = function(): (boolean, string)
+		local root = rootPart()
+		if not root then
+			return false, "No character"
+		end
+		F.Teleport.copyPosition()
+		local p = root.Position
+		return true, string.format("%.2f, %.2f, %.2f", p.X, p.Y, p.Z)
+	end,
+})
+
+C.register({
+	name = "tp",
+	aliases = { "goto" },
+	group = "Teleport",
+	description = "Teleport to a player, or to explicit coordinates.",
+	usage = "tp <player> | tp <x> <y> <z>",
+	allowExtra = true,
+	run = function(ctx: any): (boolean, string)
+		local tokens = ctx.tokens
+		if #tokens == 3 then
+			local x = tonumber(tokens[1])
+			local y = tonumber(tokens[2])
+			local z = tonumber(tokens[3])
+			if x and y and z and x == x and y == y and z == z then
+				return teleportTo(Vector3.new(x, y, z), string.format("%g, %g, %g", x, y, z))
+			end
+		end
+		if #tokens == 0 then
+			return false, "Usage: tp <player> | tp <x> <y> <z>"
+		end
+		return F.PlayerUtil.teleportTo(table.concat(tokens, " "))
+	end,
+})
+
+C.register({
+	name = "tppos",
+	aliases = { "tpcoords" },
+	group = "Teleport",
+	description = "Teleport to explicit world coordinates.",
+	usage = "tppos <x> <y> <z>",
+	args = {
+		{ name = "x", type = "number", required = true },
+		{ name = "y", type = "number", required = true },
+		{ name = "z", type = "number", required = true },
+	},
+	run = function(ctx: any): (boolean, string)
+		local p = ctx.args
+		return teleportTo(Vector3.new(p.x, p.y, p.z), string.format("%g, %g, %g", p.x, p.y, p.z))
+	end,
+})
+
+C.register({
+	name = "savepos",
+	aliases = { "saveposition" },
+	group = "Teleport",
+	description = "Save your current position (optional name).",
+	usage = "savepos [name]",
+	args = { { name = "name", type = "rest", required = false } },
+	run = function(ctx: any): (boolean, string)
+		local root = rootPart()
+		if not root then
+			return false, "No character"
+		end
+		F.Movement.savePosition(ctx.args.name)
+		return true, "Position saved"
+	end,
+})
+
+C.register({
+	name = "loadpos",
+	aliases = { "loadposition" },
+	group = "Teleport",
+	description = "Teleport back to the saved position.",
+	usage = "loadpos",
+	run = function(): (boolean, string)
+		if not ModMenu.State.savedPosition then
+			return false, "No saved position (use savepos first)"
+		end
+		F.Movement.loadPosition()
+		return true, "Teleported to saved position"
+	end,
+})
+
+C.register({
+	name = "savewp",
+	aliases = { "savewaypoint", "wp" },
+	group = "Teleport",
+	description = "Save a named waypoint for this PlaceId (same name updates it).",
+	usage = "savewp [name]",
+	args = { { name = "name", type = "rest", required = false } },
+	run = function(ctx: any): (boolean, string)
+		return F.Waypoints.save(ctx.args.name)
+	end,
+})
+
+C.register({
+	name = "tpwp",
+	aliases = { "waypoint", "wptp", "wpgoto" },
+	group = "Teleport",
+	description = "Teleport to a saved waypoint by name or index (see 'waypoints').",
+	usage = "tpwp <name|index>",
+	args = { { name = "target", type = "rest", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.Waypoints.goto_(ctx.args.target)
+	end,
+})
+
+C.register({
+	name = "delwp",
+	aliases = { "deletewaypoint", "removewp" },
+	group = "Teleport",
+	description = "Delete a waypoint by name or index.",
+	usage = "delwp <name|index>",
+	args = { { name = "target", type = "rest", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.Waypoints.remove(ctx.args.target)
+	end,
+})
+
+C.register({
+	name = "clearwp",
+	aliases = { "clearwaypoints" },
+	group = "Teleport",
+	description = "Delete every waypoint for the current PlaceId.",
+	usage = "clearwp",
+	run = function(): (boolean, string)
+		return F.Waypoints.clear()
+	end,
+})
+
+C.register({
+	name = "waypoints",
+	aliases = { "wplist" },
+	group = "Teleport",
+	description = "List saved waypoints for this PlaceId.",
+	usage = "waypoints",
+	run = function(): (boolean, string)
+		return true, F.Waypoints.format()
+	end,
+})
+
+regToggle(
+	"wpmarkers",
+	"waypoints.markers",
+	"Waypoint Markers",
+	"Show a neon marker and label at every saved waypoint in this place.",
+	{ "waypointmarkers" },
+	"Teleport"
+)
+
+-- ---------------------------------------------------------------------------
+-- Utility
+-- ---------------------------------------------------------------------------
+
+regToggle("dex", "utility.dex", "Dex Explorer", "Load/unload the Dex explorer payload.", { "explorer" }, "Utility")
+regToggle("reviz", "utility.reviz", "Reviz Admin", "Load/unload SakuraVibes999's Reviz (uses the ';' prefix).", {}, "Utility")
+regToggle("shattervast", "utility.shattervast", "ShatterVast Admin", "Load/unload Grac3Haz3Lion's ShatterVast (uses the ';' prefix).", {}, "Utility")
+regToggle("clickdelete", "utility.clickDelete", "Click Delete", "Hide the part under your cursor on click (reversible).", { "cdel" }, "Utility")
+regToggle("lockworkspace", "utility.lockWorkspace", "Lock Workspace", "Anchor non-character parts.", { "lockws", "lock" }, "Utility")
+regToggle("toolgrabber", "utility.toolGrabber", "Tool Grabber", "Move workspace tools into your Backpack.", { "grab" }, "Utility")
+regToggle("reach", "utility.reach", "Tool Reach", "Enlarge the equipped tool handle.", { "toolreach" }, "Utility")
+regToggle("clickdetectors", "interaction.clickDetectors", "Auto Click Detectors", "Fire every ClickDetector on an interval.", { "autoclick" }, "Utility")
+regToggle("touch", "interaction.touch", "Auto Touch Parts", "Fire every TouchTransmitter on an interval.", { "autotouch" }, "Utility")
+regToggle("hideguis", "misc.hideGuis", "Hide Other GUIs", "Disable other PlayerGui ScreenGuis (reversible).", { "hidegui" }, "Utility")
+
+regNumber("workspacevis", "utility.workspaceVisibility", "Workspace Visibility", "Fade non-character parts (0 = invisible, 1 = normal).", 0, 1, { "wsvis" }, "Utility")
+regNumber("interval", "interaction.interval", "Interaction Interval", "Seconds between Auto Click Detectors / Auto Touch sweeps.", 0.05, 10, { "fireinterval" }, "Utility")
+
+C.register({
+	name = "restoreworkspace",
+	aliases = { "restorews" },
+	group = "Utility",
+	description = "Restore workspace part transparency.",
+	usage = "restoreworkspace",
+	run = function(): (boolean, string)
+		F.Utility.restoreWorkspaceVisibility()
+		return true, "Workspace visibility restored"
+	end,
+})
+
+C.register({
+	name = "fecheck",
+	aliases = { "fe" },
+	group = "Utility",
+	description = "Explain the client's filtering state.",
+	usage = "fecheck",
+	run = function(): (boolean, string)
+		F.Utility.feCheck()
+		return true, "FilteringEnabled is always on (client replication is filtered)"
+	end,
+})
+
+C.register({
+	name = "playerinfo",
+	aliases = { "info" },
+	group = "Info",
+	description = "Show account age/id for a player (defaults to you).",
+	usage = "playerinfo [player]",
+	args = { { name = "player", type = "rest", required = false } },
+	run = function(ctx: any): (boolean, string)
+		return F.PlayerUtil.info(ctx.args.player)
+	end,
+})
+
+C.register({
+	name = "players",
+	aliases = { "plrs" },
+	group = "Info",
+	description = "List players in the server.",
+	usage = "players",
+	run = function(): (boolean, string)
+		return F.PlayerUtil.list()
+	end,
+})
+
+C.register({
+	name = "copyplayerpos",
+	aliases = { "copypp", "copyposplayer" },
+	group = "Info",
+	description = "Copy another player's position to the clipboard.",
+	usage = "copyplayerpos <player>",
+	args = { { name = "player", type = "rest", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.PlayerUtil.copyPosition(ctx.args.player)
+	end,
+})
+
+C.register({
+	name = "copyplayerinfo",
+	aliases = { "copypinfo", "copyplayer" },
+	group = "Info",
+	description = "Copy a player's name/UserId/age/team to the clipboard.",
+	usage = "copyplayerinfo <player>",
+	args = { { name = "player", type = "rest", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return F.PlayerUtil.copyInfo(ctx.args.player)
+	end,
+})
+
+C.register({
+	name = "version",
+	aliases = { "ver" },
+	group = "Info",
+	description = "Show the menu version and client-side scope.",
+	usage = "version",
+	run = function(): (boolean, string)
+		return true, string.format("Sakura Mod Menu %s (client-side; server-authoritative values cannot be changed)", tostring(ModMenu.Version))
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Keybinds / settings / panic
+-- ---------------------------------------------------------------------------
+
+C.register({
+	name = "bind",
+	group = "Keybinds",
+	description = "Bind a key to a command (persisted; one command per key).",
+	usage = "bind <key> <command>",
+	args = {
+		{ name = "key", type = "key", required = true },
+		{ name = "command", type = "rest", required = true },
+	},
+	run = function(ctx: any): (boolean, string)
+		return ModMenu.Keybinds.bind(ctx.args.key, ctx.args.command)
+	end,
+})
+
+C.register({
+	name = "unbind",
+	group = "Keybinds",
+	description = "Remove the binding on a key.",
+	usage = "unbind <key>",
+	args = { { name = "key", type = "key", required = true } },
+	run = function(ctx: any): (boolean, string)
+		return ModMenu.Keybinds.unbind(ctx.args.key)
+	end,
+})
+
+C.register({
+	name = "binds",
+	aliases = { "keybinds", "bindlist" },
+	group = "Keybinds",
+	description = "List persistent keybinds.",
+	usage = "binds",
+	run = function(): (boolean, string)
+		return true, ModMenu.Keybinds.format()
+	end,
+})
+
+C.register({
+	name = "openkey",
+	group = "Settings",
+	description = "Set the menu open/close key (persisted).",
+	usage = "openkey <key>",
+	args = { { name = "key", type = "key", required = true } },
+	run = function(ctx: any): (boolean, string)
+		local name = ModMenu.Keybinds.normalizeKey(ctx.args.key)
+		if not name then
+			return false, "Unknown key: " .. tostring(ctx.args.key)
+		end
+		local key = Enum.KeyCode[name]
+		if not key then
+			return false, "Unknown key: " .. name
+		end
+		-- Keep State.settings.openKey and State.strings["settings.openKey"] in
+		-- lockstep so the Settings dropdown and config survive a reload.
+		if type(ModMenu.State.setOpenKey) == "function" then
+			ModMenu.State.setOpenKey(key)
+		else
+			ModMenu.State.settings.openKey = key
+			ModMenu.State.strings["settings.openKey"] = name
+		end
+		ModMenu.Keybinds.restore()
+		local dropdownSet = ModMenu.UI and ModMenu.UI.dropdownSet
+		local keyset = dropdownSet and dropdownSet["settings.openKey"]
+		if keyset then
+			pcall(keyset, name)
+		end
+		local ok, err = ModMenu.Config.save()
+		if not ok then
+			return false, "Open key set to " .. name .. " (save failed: " .. tostring(err) .. ")"
+		end
+		return true, "Open key set to " .. name
+	end,
+})
+
+regToggle("bgimage", "settings.backgroundImage", "Background Image", "Show or hide the background photo.", { "background" }, "Settings")
+regToggle("autosave", "settings.autoSave", "Auto-Save", "Write the config on every change.", {}, "Settings")
+regToggle("remembertoggles", "settings.rememberToggles", "Remember Toggles", "Restore saved feature toggles on load.", { "remember" }, "Settings")
+regNumber("bgbrightness", "settings.bgBrightness", "Background Brightness", "Background photo brightness (0-255).", 0, 255, { "brightness" }, "Settings")
+
+C.register({
+	name = "save",
+	aliases = { "savenow" },
+	group = "Settings",
+	description = "Write the config immediately (even with Auto-Save off).",
+	usage = "save",
+	run = function(): (boolean, string)
+		local ok, err = ModMenu.Config.save(true)
+		if not ok then
+			return false, "Save failed: " .. tostring(err)
+		end
+		return true, "Settings saved to " .. ModMenu.Config.path
+	end,
+})
+
+C.register({
+	name = "wipe",
+	group = "Settings",
+	description = "Delete the saved config, reset state and re-sync widgets.",
+	usage = "wipe",
+	run = function(): (boolean, string)
+		-- Stop running features first: Wipe clears the toggle table, and a
+		-- feature left running would have no toggle to switch it off.
+		local stopped = A.resetToggles({ save = false })
+		-- Restore everything the toggle-off handlers do not own (movement,
+		-- gravity, FOV, lighting, workspace visibility, follow/view) and clear
+		-- the snapshots/touched flags so nothing reapplies after the wipe.
+		A.restoreEffects()
+		local ok, err = ModMenu.Config.wipe()
+		A.syncAll()
+		local dropdownSet = ModMenu.UI and ModMenu.UI.dropdownSet
+		local keyset = dropdownSet and dropdownSet["settings.openKey"]
+		if keyset then
+			pcall(keyset, ModMenu.State.getOpenKeyName and ModMenu.State.getOpenKeyName() or ModMenu.State.settings.openKey.Name)
+		end
+		-- Wipe clears waypoints and player-scoped config: repopulate the dynamic
+		-- dropdown lists too, not just the static widgets syncAll covers.
+		if ModMenu.UI then
+			if type(ModMenu.UI.refreshPlayerDropdowns) == "function" then
+				pcall(ModMenu.UI.refreshPlayerDropdowns)
+			end
+			if type(ModMenu.UI.refreshWaypointDropdown) == "function" then
+				pcall(ModMenu.UI.refreshWaypointDropdown)
+			end
+		end
+		if ModMenu.Menu and ModMenu.Menu.applyBackground then
+			pcall(ModMenu.Menu.applyBackground)
+		end
+		if not ok then
+			return false, "Wipe failed: " .. tostring(err)
+		end
+		return true, string.format("Config wiped (%d toggle(s) off); widgets reset to defaults", stopped)
+	end,
+})
+
+C.register({
+	name = "resettoggles",
+	aliases = { "resetall", "offall" },
+	group = "Settings",
+	description = "Turn every feature toggle off (preferences are kept).",
+	usage = "resettoggles",
+	run = function(): (boolean, string)
+		local count = A.resetToggles({ save = true })
+		return true, string.format("%d feature toggle(s) turned off", count)
+	end,
+})
+
+C.register({
+	name = "panic",
+	group = "Settings",
+	description = "Turn every feature off, restore movement/visuals/workspace/camera and close the palette.",
+	usage = "panic",
+	run = function(): (boolean, string)
+		local count = A.resetToggles({ save = true })
+		-- Also restore the non-toggle effects (movement/gravity/FOV/lighting/
+		-- workspace visibility and the follow/view camera) and synchronize
+		-- every widget, so Panic leaves no touched value to reapply.
+		A.restoreEffects()
+		A.syncAll()
+		local dropdownSet = ModMenu.UI and ModMenu.UI.dropdownSet
+		local keyset = dropdownSet and dropdownSet["settings.openKey"]
+		if keyset and ModMenu.State.getOpenKeyName then
+			pcall(keyset, ModMenu.State.getOpenKeyName())
+		end
+		if ModMenu.Palette then
+			ModMenu.Palette.close()
+		end
+		return true, string.format("Panic: %d toggle(s) off, movement/workspace/camera restored", count)
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Help (registered last so it can describe everything)
+-- ---------------------------------------------------------------------------
+
+C.register({
+	name = "help",
+	aliases = { "commands", "?" },
+	group = "Commands",
+	description = "List commands, or show details for one command.",
+	usage = "help [command]",
+	args = { { name = "command", type = "string", required = false } },
+	run = function(ctx: any): (boolean, string)
+		return C.help(ctx.args.command)
+	end,
+})
+
+C.register({
+	name = "cmds",
+	aliases = { "commandlist" },
+	group = "Commands",
+	description = "List every command grouped by category.",
+	usage = "cmds",
+	run = function(): (boolean, string)
+		return C.help(nil)
+	end,
+})
+
+-- Config already loaded State.keybinds; validate them now that every command
+-- exists, then attach the global key listener.
+ModMenu.Keybinds.restore()
+ModMenu.Keybinds.start()
+end
 
 -- ===== src\init.lua =====
+do
 --!strict
 -- init.luau
 local C = ModMenu.UI.Components
 local Panels = ModMenu.Menu.Panels
 local T = ModMenu.Theme
 
--- Ids starting with "settings." are preferences (auto-save, remember-toggles,
--- background), not feature toggles. Reset and restore must leave them alone.
-local function isPreference(id: string): boolean
-	return string.sub(id, 1, 9) == "settings."
+-- ---------------------------------------------------------------------------
+-- Dynamic list helpers (player dropdowns + waypoint management)
+-- ---------------------------------------------------------------------------
+
+local function collectPlayerNames(): { string }
+	local names: { string } = {}
+	for _, player in ModMenu.Services.Players:GetPlayers() do
+		table.insert(names, player.Name)
+	end
+	table.sort(names)
+	if #names == 0 then
+		names = { "(none)" }
+	end
+	return names
 end
 
+local function firstOtherPlayerName(): string?
+	local localPlayer = ModMenu.Services.Players.LocalPlayer
+	for _, player in ModMenu.Services.Players:GetPlayers() do
+		if player ~= localPlayer then
+			return player.Name
+		end
+	end
+	return nil
+end
+
+local function ensureSelection(id: string, names: { string })
+	if #names == 0 then
+		return
+	end
+	local current = ModMenu.Actions.getString(id)
+	local valid = false
+	for _, name in names do
+		if name == current then
+			valid = true
+			break
+		end
+	end
+	if not valid then
+		ModMenu.Actions.setString(id, names[1], { save = false, apply = false })
+	end
+end
+
+local function refreshPlayerDropdowns()
+	local names = collectPlayerNames()
+	for _, id in { "character.viewTarget", "utility.playerInfoTarget", "player.target" } do
+		local dropdown = ModMenu.UI.dropdowns and ModMenu.UI.dropdowns[id]
+		if dropdown then
+			dropdown.refresh(names)
+			ensureSelection(id, names)
+		end
+	end
+end
+ModMenu.UI.refreshPlayerDropdowns = refreshPlayerDropdowns
+
+local function refreshWaypointDropdown()
+	local names = ModMenu.Features.Waypoints.names()
+	if #names == 0 then
+		names = { "(none)" }
+	end
+	local dropdown = ModMenu.UI.dropdowns and ModMenu.UI.dropdowns["waypoints.target"]
+	if dropdown then
+		dropdown.refresh(names)
+		ensureSelection("waypoints.target", names)
+	end
+end
+ModMenu.UI.refreshWaypointDropdown = refreshWaypointDropdown
+ModMenu.Features.Waypoints.onChanged = refreshWaypointDropdown
+
 -- Shared by the Home shortcut and the Visual tab entry: both use the id
--- "visual.fullbright", so they must register the SAME callback (the UI
--- registry keeps one entry per distinct callback for an id).
+-- "visual.fullbright", so they must register the SAME callback (Actions keeps
+-- one copy per distinct callback for an id).
 local function applyFullbright(v: boolean)
 	ModMenu.Features.Visual.fullbright(v)
 end
@@ -4025,11 +9620,75 @@ do
 	C.slider(p, "player.walkspeed", "WalkSpeed", 0, 200, 16, function(v) ModMenu.Features.Movement.setWalkSpeed(v) end)
 	C.slider(p, "player.jumppower", "JumpPower", 0, 200, 50, function(v) ModMenu.Features.Movement.setJumpPower(v) end)
 	C.slider(p, "player.gravity", "Gravity", 0, 300, 196.2, function(v) ModMenu.Features.Movement.setGravity(v) end)
-	C.section(p, "Waypoints")
-	C.button(p, "Save Waypoint", function() ModMenu.Features.Movement.saveWaypoint() end)
-	C.button(p, "Teleport to Last", function()
-		local wps = ModMenu.Features.Movement.getWaypoints()
-		if #wps > 0 then ModMenu.Features.Movement.teleportWaypoint(#wps) end
+	C.section(p, "Waypoints (this PlaceId)")
+	C.button(p, "Save Waypoint (type a name)", function()
+		ModMenu.Palette.openWith("savewp ")
+	end)
+	local waypointNames = ModMenu.Features.Waypoints.names()
+	if #waypointNames == 0 then
+		waypointNames = { "(none)" }
+	end
+	C.dropdown(p, "waypoints.target", "Waypoint", waypointNames, waypointNames[1])
+	C.button(p, "Teleport to Waypoint", function()
+		local target = ModMenu.Actions.getString("waypoints.target")
+		if not target or target == "(none)" then
+			ModMenu.Notify("Waypoint", "No waypoints saved for this place")
+			return
+		end
+		local ok, message = ModMenu.Features.Waypoints.goto_(target)
+		ModMenu.Notify("Waypoint", message)
+	end)
+	C.button(p, "Delete Waypoint", function()
+		local target = ModMenu.Actions.getString("waypoints.target")
+		if not target or target == "(none)" then
+			ModMenu.Notify("Waypoint", "No waypoints saved for this place")
+			return
+		end
+		local ok, message = ModMenu.Features.Waypoints.remove(target)
+		ModMenu.Notify("Waypoint", message)
+	end)
+	C.button(p, "Clear Waypoints", function()
+		local ok, message = ModMenu.Features.Waypoints.clear()
+		ModMenu.Notify("Waypoint", message)
+	end)
+	C.toggle(p, "waypoints.markers", "Show Waypoint Markers", false, function(v)
+		ModMenu.Features.Waypoints.setMarkers(v)
+	end)
+	C.section(p, "Players")
+	local playerNames = collectPlayerNames()
+	local playerInitial = firstOtherPlayerName() or playerNames[1]
+	C.dropdown(p, "player.target", "Player", playerNames, playerInitial)
+	C.button(p, "Teleport to Player", function()
+		local target = ModMenu.Actions.getString("player.target")
+		local ok, message = ModMenu.Features.PlayerUtil.teleportTo(target)
+		ModMenu.Notify("Teleport", message)
+	end)
+	C.button(p, "Spectate / View", function()
+		local target = ModMenu.Actions.getString("player.target")
+		local ok, message = ModMenu.Features.PlayerUtil.view(target)
+		ModMenu.Notify("View", message)
+	end)
+	C.button(p, "Follow Player", function()
+		local target = ModMenu.Actions.getString("player.target")
+		local ok, message = ModMenu.Features.PlayerUtil.follow(target)
+		ModMenu.Notify("Follow", message)
+	end)
+	C.button(p, "Unfollow / Restore Camera", function()
+		local ok, message = ModMenu.Features.PlayerUtil.unfollow(true)
+		ModMenu.Notify("Follow", message)
+	end)
+	C.button(p, "Copy Player Position", function()
+		local target = ModMenu.Actions.getString("player.target")
+		local ok, message = ModMenu.Features.PlayerUtil.copyPosition(target)
+		ModMenu.Notify("Player Position", message)
+	end)
+	C.button(p, "Player Info", function()
+		local target = ModMenu.Actions.getString("player.target")
+		local ok, message = ModMenu.Features.PlayerUtil.info(target)
+		ModMenu.Notify("Player Info", message, 6)
+	end)
+	C.button(p, "List Players", function()
+		ModMenu.Palette.runCommand("players")
 	end)
 end
 
@@ -4045,7 +9704,14 @@ end
 -- Visual
 do
 	local p = Panels.visual
-	C.toggle(p, "visual.esp", "Player ESP (Highlight)", false, function(v) ModMenu.Features.Visual.esp(v) end)
+	C.toggle(p, "visual.esp", "Player ESP (Highlight + Labels)", false, function(v) ModMenu.Features.Visual.esp(v) end)
+	C.toggle(p, "visual.espTeamCheck", "ESP Team Check", false, function() ModMenu.Features.Visual.refreshESP() end)
+	C.toggle(p, "visual.espOutline", "ESP Outline", true, function() ModMenu.Features.Visual.refreshESP() end)
+	C.toggle(p, "visual.espNames", "ESP Names", true, function() ModMenu.Features.Visual.refreshESP() end)
+	C.toggle(p, "visual.espHealth", "ESP Health", true, function() ModMenu.Features.Visual.refreshESP() end)
+	C.toggle(p, "visual.espDistance", "ESP Distance Label", true, function() ModMenu.Features.Visual.refreshESP() end)
+	C.slider(p, "visual.espMaxDistance", "ESP Max Distance (0 = all)", 0, 5000, 0, function() ModMenu.Features.Visual.refreshESP() end)
+	C.slider(p, "visual.espFillTransparency", "ESP Fill Transparency", 0, 1, 0.5, function() ModMenu.Features.Visual.refreshESP() end)
 	C.toggle(p, "visual.fullbright", "Fullbright", false, applyFullbright)
 	C.toggle(p, "visual.removeFog", "Remove Fog", false, function(v) ModMenu.Features.Visual.removeFog(v) end)
 	C.slider(p, "visual.fov", "Field of View", 40, 120, 70, function(v) ModMenu.Features.Visual.setFOV(v) end)
@@ -4055,7 +9721,16 @@ end
 -- World
 do
 	local p = Panels.world
+	C.section(p, "Graphics")
 	C.toggle(p, "world.antiLag", "Anti-Lag / Low Graphics", false, function(v) ModMenu.Features.World.antiLag(v) end)
+	C.section(p, "Anti-Idle")
+	C.toggle(p, "qol.antiIdle", "Anti-Idle (VirtualUser)", false, function(v) ModMenu.Features.QoL.antiIdle(v) end)
+	C.slider(p, "qol.antiIdleInterval", "Anti-Idle Interval (s)", 5, 300, 60)
+	C.section(p, "Server")
+	C.button(p, "Show Server Info", function() ModMenu.Palette.runCommand("serverinfo") end)
+	C.button(p, "Copy JobId", function() ModMenu.Palette.runCommand("copyjobid") end)
+	C.button(p, "Join JobId...", function() ModMenu.Palette.openWith("joinserver ") end)
+	C.button(p, "Server Hop (new server)", function() ModMenu.Palette.runCommand("hop") end)
 	C.button(p, "Rejoin", function() ModMenu.Features.Teleport.rejoin() end)
 end
 
@@ -4064,6 +9739,14 @@ do
 	local p = Panels.teleport
 	C.button(p, "Teleport to Spawn", function() ModMenu.Features.Teleport.toSpawn() end)
 	C.button(p, "Copy Position", function() ModMenu.Features.Teleport.copyPosition() end)
+	C.section(p, "Players")
+	C.button(p, "Teleport to Player...", function() ModMenu.Palette.openWith("tp ") end)
+	C.button(p, "Follow Player...", function() ModMenu.Palette.openWith("follow ") end)
+	C.button(p, "Unfollow", function() ModMenu.Features.PlayerUtil.unfollow(true) end)
+	C.section(p, "Waypoints")
+	C.button(p, "List Waypoints", function() ModMenu.Palette.runCommand("waypoints") end)
+	C.button(p, "Save Waypoint...", function() ModMenu.Palette.openWith("savewp ") end)
+	C.button(p, "Teleport to Waypoint...", function() ModMenu.Palette.openWith("tpwp ") end)
 	C.button(p, "Rejoin Server", function() ModMenu.Features.Teleport.rejoin() end)
 end
 
@@ -4079,14 +9762,15 @@ do
 	C.toggle(p, "character.nolegs", "No Legs", false, function(v) ModMenu.Features.Character.setLimbs("legs", v) end)
 	C.toggle(p, "character.blockHats", "Block Hats", false, function(v) ModMenu.Features.Character.blockHats(v) end)
 	C.section(p, "Camera")
-	local players = {}
-	for _, plr in ModMenu.Services.Players:GetPlayers() do
-		table.insert(players, plr.Name)
-	end
-	C.dropdown(p, "character.viewTarget", "View Player", players, players[1], function(v)
-		ModMenu.Features.Character.view(v)
+	local players = collectPlayerNames()
+	C.dropdown(p, "character.viewTarget", "View Player", players, firstOtherPlayerName() or players[1], function(v)
+		ModMenu.Features.PlayerUtil.view(v)
 	end)
-	C.button(p, "Unview", function() ModMenu.Features.Character.view(nil) end)
+	C.button(p, "Unview", function() ModMenu.Features.PlayerUtil.unview() end)
+	C.button(p, "Follow Selected", function()
+		ModMenu.Features.PlayerUtil.follow(ModMenu.Actions.getString("character.viewTarget"))
+	end)
+	C.button(p, "Unfollow", function() ModMenu.Features.PlayerUtil.unfollow(true) end)
 	C.button(p, "Reset Movement", function() ModMenu.Features.Movement.resetMovement() end)
 end
 
@@ -4132,12 +9816,10 @@ do
 	C.slider(p, "interaction.interval", "Fire Interval (s)", 0.05, 10, 1)
 	C.section(p, "Diagnostics")
 	C.button(p, "FE Check", function() ModMenu.Features.Utility.feCheck() end)
-	local players = {}
-	for _, plr in ModMenu.Services.Players:GetPlayers() do
-		table.insert(players, plr.Name)
-	end
-	C.dropdown(p, "utility.playerInfoTarget", "Player Info Target", players, players[1], function(v)
-		ModMenu.Features.Utility.playerInfo(v)
+	local players = collectPlayerNames()
+	C.dropdown(p, "utility.playerInfoTarget", "Player Info Target", players, firstOtherPlayerName() or players[1], function(v)
+		local ok, message = ModMenu.Features.PlayerUtil.info(v)
+		ModMenu.Notify("Player Info", message, 6)
 	end)
 end
 
@@ -4149,10 +9831,22 @@ do
 	for _, k in Enum.KeyCode:GetEnumItems() do
 		table.insert(keys, k.Name)
 	end
-	C.dropdown(p, "settings.openKey", "Open Key", keys, ModMenu.State.settings.openKey.Name, function(v)
+	C.dropdown(p, "settings.openKey", "Open Key", keys, ModMenu.State.getOpenKeyName(), function(v)
 		local k = Enum.KeyCode[v]
 		if k then
-			ModMenu.State.settings.openKey = k
+			-- Canonical setter keeps State.settings.openKey and
+			-- State.strings["settings.openKey"] identical.
+			if type(ModMenu.State.setOpenKey) == "function" then
+				ModMenu.State.setOpenKey(k)
+			else
+				ModMenu.State.settings.openKey = k
+				ModMenu.State.strings["settings.openKey"] = k.Name
+			end
+			-- A binding on the new open key would fire at the same time as the
+			-- menu; restore() drops reserved-key bindings and re-persists.
+			if ModMenu.Keybinds then
+				ModMenu.Keybinds.restore()
+			end
 			pcall(ModMenu.Config.save)
 			ModMenu.Notify("Settings", "Open key set to " .. v)
 		end
@@ -4164,6 +9858,26 @@ do
 	end)
 	C.slider(p, "settings.bgBrightness", "Background Brightness", 0, 255, 80, function()
 		ModMenu.Menu.applyBackground()
+	end)
+	C.section(p, "Commands")
+	local commandNote = Instance.new("TextLabel")
+	commandNote.Size = UDim2.new(1, -8, 0, 54)
+	commandNote.BackgroundTransparency = 1
+	commandNote.TextWrapped = true
+	commandNote.TextColor3 = T.textSecondary
+	commandNote.Font = T.font
+	commandNote.TextSize = 12
+	commandNote.Text = "Ctrl+K opens the palette (or the >_ button). Type 'cmds' for every command, 'help <command>' for details, and 'bind <key> <command>' for persistent keybinds."
+	commandNote.Parent = p
+	T.textStroke(commandNote, 0.7)
+	C.button(p, "Open Command Palette", function()
+		ModMenu.Palette.open()
+	end)
+	C.button(p, "List Commands", function()
+		ModMenu.Palette.runCommand("cmds")
+	end)
+	C.button(p, "List Keybinds", function()
+		ModMenu.Palette.runCommand("binds")
 	end)
 	C.section(p, "Persistence")
 	C.toggle(p, "settings.autoSave", "Auto-Save", ModMenu.State.settings.autoSave, function(v)
@@ -4181,21 +9895,7 @@ do
 	-- Turn every feature toggle off (runs each off-handler so the effect is
 	-- reverted) and bring the toggle widgets back in sync with the state.
 	local function setFeatureTogglesOff()
-		for id, callbacks in ModMenu.UI.toggleApply do
-			if not isPreference(id) and ModMenu.State.toggles[id] then
-				ModMenu.State.toggles[id] = false
-				for _, apply in callbacks do
-					pcall(apply, false)
-				end
-			end
-		end
-		for id, syncers in ModMenu.UI.toggleSync do
-			if not isPreference(id) then
-				for _, sync in syncers do
-					pcall(sync, false)
-				end
-			end
-		end
+		return ModMenu.Actions.resetToggles({ save = false })
 	end
 	C.button(p, "Reset Toggles Now", function()
 		setFeatureTogglesOff()
@@ -4207,64 +9907,54 @@ do
 		-- running has to be stopped first -- otherwise it keeps running with
 		-- no toggle left to turn it off.
 		setFeatureTogglesOff()
-		pcall(ModMenu.Config.wipe)
-		-- Config.wipe() reseeded the defaults in memory; bring every toggle
-		-- widget (preferences and features) back in sync with the new state.
-		for id, syncers in ModMenu.UI.toggleSync do
-			local v = ModMenu.State.toggles[id] == true
-			for _, sync in syncers do
-				pcall(sync, v)
-			end
+		-- Restore movement/gravity/FOV/lighting/workspace visibility and the
+		-- follow camera, then clear their snapshots/touched flags.
+		ModMenu.Actions.restoreEffects()
+		local ok, err = ModMenu.Config.wipe()
+		if not ok then
+			ModMenu.Notify("Settings", "Wipe failed: " .. tostring(err))
 		end
+		-- Config.wipe() reseeded the defaults in memory; bring every widget
+		-- (toggles, sliders, dropdowns) back in sync with the new state.
+		ModMenu.Actions.syncAll()
 		local keyset = ModMenu.UI.dropdownSet["settings.openKey"]
 		if keyset then
-			pcall(keyset, ModMenu.State.settings.openKey.Name)
+			pcall(keyset, ModMenu.State.getOpenKeyName())
 		end
+		refreshPlayerDropdowns()
+		refreshWaypointDropdown()
 		ModMenu.Menu.applyBackground()
-		ModMenu.Notify("Settings", "Config wiped and reset.")
+		ModMenu.Notify("Settings", if ok then "Config wiped and reset." else "Config reset (file not removed).")
 	end)
 end
 
--- Keep the player lists current as players join/leave.
+-- Keep the player/waypoint lists current as players join/leave and waypoints
+-- change. refreshPlayerDropdowns is exposed for the wipe command's UI re-sync.
 do
-	local function refreshPlayerDropdowns()
-		local names = {}
-		for _, plr in ModMenu.Services.Players:GetPlayers() do
-			table.insert(names, plr.Name)
-		end
-		local views = ModMenu.UI.dropdowns["character.viewTarget"]
-		if views then views.refresh(names) end
-		local infos = ModMenu.UI.dropdowns["utility.playerInfoTarget"]
-		if infos then infos.refresh(names) end
-	end
 	table.insert(ModMenu.State.getConnections("menu"), ModMenu.Services.Players.PlayerAdded:Connect(refreshPlayerDropdowns))
-	table.insert(ModMenu.State.getConnections("menu"), ModMenu.Services.Players.PlayerRemoving:Connect(refreshPlayerDropdowns))
+	-- PlayerRemoving fires while the leaving player can still be observed by
+	-- GetPlayers(); defer so the dropdown is rebuilt from the post-removal list.
+	table.insert(ModMenu.State.getConnections("menu"), ModMenu.Services.Players.PlayerRemoving:Connect(function()
+		task.defer(refreshPlayerDropdowns)
+	end))
+	refreshPlayerDropdowns()
+	refreshWaypointDropdown()
 end
 
 -- Single explicit restore point. Widgets no longer run their feature while
 -- being built, so re-apply the toggles loaded from config once, after the whole
 -- UI exists -- and only when the user opted in. Preferences ("settings.") are
 -- skipped: they are read live, never "enabled".
-if ModMenu.State.settings.rememberToggles then
-	for id, callbacks in ModMenu.UI.toggleApply do
-		if not isPreference(id) and ModMenu.State.toggles[id] == true then
-			for _, apply in callbacks do
-				pcall(apply, true)
-			end
-		end
-	end
-end
+ModMenu.Actions.applySaved()
 
 -- Re-apply sliders the user actually set (persisted via config). Untouched
 -- defaults are skipped so load does not fire every feature on its own.
-for id, callbacks in ModMenu.UI.numberApply do
-	if ModMenu.State.touched[id] and ModMenu.State.numbers[id] ~= nil then
-		for _, apply in callbacks do
-			pcall(apply, ModMenu.State.numbers[id])
-		end
-	end
-end
+ModMenu.Actions.applySavedNumbers()
 
 ModMenu.Menu.applyZOrder()
-ModMenu.Notify("Mod Menu", "Loaded. Press " .. ModMenu.State.settings.openKey.Name .. " to open.")
+ModMenu.Notify(
+	"Mod Menu",
+	"Loaded. Press " .. ModMenu.State.settings.openKey.Name .. " to open; Ctrl+K for commands."
+)
 -- init complete
+end

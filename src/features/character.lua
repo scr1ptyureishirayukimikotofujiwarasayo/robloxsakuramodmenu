@@ -23,20 +23,28 @@ end
 
 ModMenu.Features.Character.platformStand = function(enabled: boolean)
 	local h = hum()
+	ModMenu.State.originalPlatformStand = ModMenu.State.originalPlatformStand or {}
 	if enabled then
 		if not h then return end
-		ModMenu.State.originalPlatformStand[h] = h.PlatformStand
+		-- Snapshot once per humanoid. Double-enable must not overwrite the real
+		-- original with the `true` we just applied.
+		if ModMenu.State.originalPlatformStand[h] == nil then
+			local original = h.PlatformStand
+			ModMenu.State.originalPlatformStand[h] = original == true
+		end
 		h.PlatformStand = true
 	else
 		if h then
 			local original = ModMenu.State.originalPlatformStand[h]
-			h.PlatformStand = if original ~= nil then original else false
+			-- Nil-guard: a humanoid we never snapshotted (e.g. respawned while
+			-- the toggle was on) must not index a missing entry.
+			h.PlatformStand = if original ~= nil then original == true else false
 			ModMenu.State.originalPlatformStand[h] = nil
 		end
 		-- Drop entries for humanoids that no longer exist (old characters) so
 		-- the table cannot grow across respawns.
 		for humanoid in ModMenu.State.originalPlatformStand do
-			if humanoid.Parent == nil then
+			if humanoid == nil or humanoid.Parent == nil then
 				ModMenu.State.originalPlatformStand[humanoid] = nil
 			end
 		end
@@ -235,6 +243,13 @@ table.insert(ModMenu.State.getConnections("character.respawn"), S.Players.LocalP
 	ModMenu.State.invisibleDisplay = nil
 
 	if ModMenu.State.toggles["character.platformStand"] then
+		-- Record the new humanoid's original before forcing it on. Without this
+		-- the respawned humanoid has no snapshot and toggling off would guess.
+		ModMenu.State.originalPlatformStand = ModMenu.State.originalPlatformStand or {}
+		if ModMenu.State.originalPlatformStand[h] == nil then
+			local original = h.PlatformStand
+			ModMenu.State.originalPlatformStand[h] = original == true
+		end
 		h.PlatformStand = true
 	end
 	-- Wait a frame so the character's body parts are fully parented first.

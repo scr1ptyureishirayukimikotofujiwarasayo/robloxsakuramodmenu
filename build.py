@@ -7,34 +7,47 @@ Source files may be `.luau` (local project) or `.lua` (the GitHub repo); the
 resolver accepts either.
 
 Usage:  python build.py [version]
+
+Keep the default version here in sync with ModMenu.Version in
+src/core/state.lua (the banner is generated from this argument).
 """
 import os
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-VERSION = sys.argv[1] if len(sys.argv) > 1 else "0.5.0"
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "0.7.1"
 
 ORDER = [
     "core/compat",
     "core/services",
     "core/notify",
     "core/state",
+    "core/actions",
+    "core/waypoints",
+    "core/players",
     "core/config",
+    "core/commands",
+    "core/keybinds",
     "ui/theme",
     "ui/components",
     "ui/menu",
+    "ui/palette",
     "features/movement",
     "features/visual",
     "features/character",
+    "features/waypoints",
+    "features/playerutil",
     "features/utility",
     "features/teleport",
     "features/world",
+    "features/qol",
     "features/protection",
     "features/interaction",
     "features/misc",
     "features/dex",
     "features/reviz",
     "features/shattervast",
+    "features/commandset",
     "init",
 ]
 
@@ -57,7 +70,12 @@ for rel in ORDER:
     with open(path, "r", encoding="utf-8") as f:
         content = f.read().replace("\r\n", "\n").rstrip("\n")
     out.append("-- ===== src\\" + rel.replace("/", "\\") + os.path.splitext(path)[1] + " =====")
+    # Wrap each module in its own block: locals stay private to the module and
+    # their registers are reclaimed afterwards, keeping the single-chunk bundle
+    # under Luau's 200-local limit.
+    out.append("do")
     out.append(content)
+    out.append("end")
     out.append("")
 
 bundle = "\n".join(out)

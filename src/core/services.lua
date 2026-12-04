@@ -35,4 +35,10 @@ local cachedServices = {
 ModMenu = ModMenu or {}
 ModMenu.Services = cachedServices
 ModMenu.LocalPlayer = cachedServices.Players.LocalPlayer
+-- The camera instance can be replaced by the game (respawn, scripted camera
+-- swaps). Always read Workspace.CurrentCamera at call sites; this snapshot is
+-- retained only for backwards compatibility and refreshed by getCamera().
+ModMenu.getCamera = function(): Camera?
+	return cachedServices.Workspace.CurrentCamera
+end
 ModMenu.Camera = cachedServices.Workspace.CurrentCamera

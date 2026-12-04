@@ -61,24 +61,17 @@ local function ensureLocalBackgroundFile(): string?
 end
 
 -- Returns (content id or nil, source tag "custom" | "rbxassetid" | "none").
-local function resolveBackgroundImage(): (string?, string)
+-- Must not touch the network: first UI construction runs on the main thread,
+-- and a blocking HttpGet there froze the menu for seconds on slow machines.
+local function resolveExistingBackground(): (string?, string)
 	local custom = getcustomasset or getsynasset
 	if custom then
-		-- Try existing local files first without blocking on network
 		for _, file in BACKGROUND_FILES do
 			if not readfile or hasValidPngFile(file) then
 				local ok, cid = pcall(custom, file)
 				if ok and type(cid) == "string" and cid ~= "" then
 					return cid, "custom"
 				end
-			end
-		end
-		-- Download if missing and try again
-		local downloaded = ensureLocalBackgroundFile()
-		if downloaded then
-			local ok, cid = pcall(custom, downloaded)
-			if ok and type(cid) == "string" and cid ~= "" then
-				return cid, "custom"
 			end
 		end
 	end
@@ -93,15 +86,41 @@ end
 -- properties must never be set on their result.
 local function destroyExistingGui()
 	local containers = {}
+	local seen = {}
+	local function addContainer(holder: any)
+		if typeof(holder) == "Instance" and not seen[holder] then
+			seen[holder] = true
+			table.insert(containers, holder)
+		end
+	end
+
+	-- gethui() can return a hidden folder that is neither CoreGui nor PlayerGui.
+	-- Skipping it is how a previous run's window survived on some executors.
+	if type(gethui) == "function" then
+		local okHidden, hidden = pcall(gethui)
+		if okHidden then
+			addContainer(hidden)
+		end
+	end
 	local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
-	if okCore and coreGui then table.insert(containers, coreGui) end
+	if okCore then
+		addContainer(coreGui)
+	end
 	local lp = ModMenu.Services.Players.LocalPlayer
 	local pg = lp and lp:FindFirstChild("PlayerGui")
-	if pg then table.insert(containers, pg) end
+	if pg then
+		addContainer(pg)
+	end
+	-- A previous run's global reference may still point at a live window.
+	local previous = ModMenu.Menu
+	if typeof(previous) == "table" and typeof(previous.ScreenGui) == "Instance" and previous.ScreenGui.Name == "ModMenu" then
+		pcall(function() previous.ScreenGui:Destroy() end)
+	end
+
 	for _, holder in containers do
-		for _, d in holder:GetDescendants() do
-			if d:IsA("ScreenGui") and d.Name == "ModMenu" then
-				pcall(function() d:Destroy() end)
+		for _, descendant in holder:GetDescendants() do
+			if descendant:IsA("ScreenGui") and descendant.Name == "ModMenu" then
+				pcall(function() descendant:Destroy() end)
 			end
 		end
 	end
@@ -222,8 +241,9 @@ backgroundImage.Visible = false
 backgroundImage.Parent = root
 ModMenu.Menu.BackgroundImage = backgroundImage
 
-local imageId, imageSource = resolveBackgroundImage()
+local imageId, imageSource = resolveExistingBackground()
 local hasImage = imageId ~= nil
+local backgroundToken = 0
 
 local function applyBackground()
 	local on = hasImage and ModMenu.State.toggles["settings.backgroundImage"] ~= false
@@ -238,6 +258,7 @@ if hasImage then
 	backgroundImage.Image = imageId
 	if imageSource == "rbxassetid" then
 		-- Uploaded decals may never load on some executors; fall back to solid.
+		local token = backgroundToken
 		task.spawn(function()
 			for _ = 1, 8 do
 				local ok, isLoaded = pcall(function()
@@ -246,6 +267,7 @@ if hasImage then
 				if not ok then return end -- member missing: leave the image alone
 				if isLoaded then return end
 				task.wait(1)
+				if token ~= backgroundToken then return end -- local background took over
 			end
 			hasImage = false
 			applyBackground()
@@ -253,6 +275,30 @@ if hasImage then
 		end)
 	end
 end
+
+-- Fetch/write the local background off the construction path. The visible UI
+-- is already built; when the download finishes we swap the Image in place and
+-- re-run applyBackground(). No network call blocks first paint.
+task.spawn(function()
+	local custom = getcustomasset or getsynasset
+	if not custom or hasValidPngFile(BACKGROUND_FILES[1]) then
+		return
+	end
+	local localFile = ensureLocalBackgroundFile()
+	if not localFile then
+		return
+	end
+	if not ModMenu.Menu.ScreenGui or ModMenu.Menu.ScreenGui.Parent == nil then
+		return
+	end
+	local ok, cid = pcall(custom, localFile)
+	if ok and type(cid) == "string" and cid ~= "" then
+		backgroundToken += 1
+		backgroundImage.Image = cid
+		hasImage = true
+		applyBackground()
+	end
+end)
 applyBackground()
 
 local function applyZOrder()
@@ -310,6 +356,17 @@ end
 
 local closeBtn = titleButton(-28, "✕", 12, Theme.danger)
 local minBtn = titleButton(-54, "–", 14, Theme.surface)
+-- Visible entry point for the command palette; the palette module is loaded
+-- after this file, so resolve it lazily on click.
+local paletteBtn = titleButton(-80, ">_", 11, Theme.surface)
+paletteBtn.Activated:Connect(function()
+	local palette = ModMenu.Palette
+	if palette and type(palette.toggle) == "function" then
+		palette.toggle()
+	end
+end)
+ModMenu.Menu.PaletteButton = paletteBtn
+ModMenu.Menu.TopBar = topBar
 
 local sidebar = Instance.new("ScrollingFrame")
 sidebar.Size = UDim2.new(0, 122, 1, -34)
@@ -541,6 +598,8 @@ floating.Activated:Connect(function() setOpen(true) end)
 
 trackConnection(S.UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end
+	-- Never toggle the menu while the user is typing (palette, chat, etc.).
+	if UserInputService:GetFocusedTextBox() then return end
 	if input.KeyCode == ModMenu.State.settings.openKey then
 		setOpen(not ModMenu.Menu.Open)
 		return

@@ -80,21 +80,41 @@ firetouchinterest = missing("function", firetouchinterest)
 -- switches its own toggle back off when the executor does not provide it.
 fireclickdetector = missing("function", fireclickdetector)
 
-waxwritefile, waxreadfile = writefile, readfile
+-- File API wrappers. Keep the executor's ORIGINAL functions in one place so
+-- re-executing the menu cannot wrap its own wrapper again (nested pcalls make
+-- every later write slower and collapse two different error shapes). The
+-- originals are cached on the real global table, which survives re-execution.
+local globalEnv = (type(_G) == "table" and rawget(_G, "__ModMenuCompatGlobals")) or nil
+if type(globalEnv) ~= "table" then
+	globalEnv = {}
+	if type(_G) == "table" then
+		pcall(function()
+			rawset(_G, "__ModMenuCompatGlobals", globalEnv)
+		end)
+	end
+end
+if type(writefile) == "function" then
+	globalEnv.rawWritefile = globalEnv.rawWritefile or writefile
+	globalEnv.rawReadfile = globalEnv.rawReadfile or readfile
+end
+waxwritefile = globalEnv.rawWritefile or writefile
+waxreadfile = globalEnv.rawReadfile or readfile
 if type(waxwritefile) == "function" then
+	local rawWrite = waxwritefile
 	writefile = function(file: string, data: string, safe: boolean?)
 		if safe == true then
-			return pcall(waxwritefile, file, data)
+			return pcall(rawWrite, file, data)
 		end
-		waxwritefile(file, data)
+		rawWrite(file, data)
 	end
 end
 if type(waxreadfile) == "function" then
+	local rawRead = waxreadfile
 	readfile = function(file: string, safe: boolean?)
 		if safe == true then
-			return pcall(waxreadfile, file)
+			return pcall(rawRead, file)
 		end
-		return waxreadfile(file)
+		return rawRead(file)
 	end
 end
 isfile = missing("function", isfile, readfile and function(file: string): boolean
@@ -160,6 +180,35 @@ if
 	and typeof(ModMenu.Features.Utility.restoreWorkspaceVisibility) == "function"
 then
 	pcall(ModMenu.Features.Utility.restoreWorkspaceVisibility)
+end
+
+-- Slider/one-shot effects the toggle loop cannot cover, plus transient
+-- resources that would otherwise survive the State swap:
+--   * FOV and Lighting.ClockTime (original snapshots)
+--   * WalkSpeed/JumpPower/HipHeight/Gravity (original snapshots)
+--   * leftover ESP highlights/labels, waypoint markers, follow camera lock
+if typeof(ModMenu.Features) == "table" then
+	local Features = ModMenu.Features
+	if typeof(Features.Visual) == "table" then
+		if typeof(Features.Visual.restoreOriginals) == "function" then
+			pcall(Features.Visual.restoreOriginals)
+		end
+		if typeof(Features.Visual.cleanupESP) == "function" then
+			pcall(Features.Visual.cleanupESP)
+		end
+	end
+	if typeof(Features.Movement) == "table" and typeof(Features.Movement.restoreOriginals) == "function" then
+		pcall(Features.Movement.restoreOriginals)
+	end
+	if typeof(Features.Waypoints) == "table" and typeof(Features.Waypoints.cleanup) == "function" then
+		pcall(Features.Waypoints.cleanup)
+	end
+	if typeof(Features.PlayerUtil) == "table" and typeof(Features.PlayerUtil.cleanup) == "function" then
+		pcall(Features.PlayerUtil.cleanup)
+	end
+	if typeof(Features.QoL) == "table" and typeof(Features.QoL.cleanup) == "function" then
+		pcall(Features.QoL.cleanup)
+	end
 end
 
 if typeof(ModMenu.State) == "table" and typeof(ModMenu.State.connections) == "table" then

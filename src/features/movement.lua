@@ -57,6 +57,9 @@ ModMenu.Features.Movement.setJumpPower = function(value: number)
 end
 
 ModMenu.Features.Movement.setGravity = function(value: number)
+	if ModMenu.State.originalGravity == nil then
+		ModMenu.State.originalGravity = Workspace.Gravity
+	end
 	Workspace.Gravity = value
 end
 
@@ -75,17 +78,36 @@ end
 local FLY_SMOOTHING = 9 -- per-second lerp rate; higher = snappier
 local FLY_MOVER_NAME = "ModMenuFlyVelocity"
 local FLY_ATTACH_NAME = "ModMenuFlyAttach"
+local FLOAT_MOVER_NAME = "ModMenuFloat"
 
--- Destroy any mover/attachment left on a root part (idempotent).
-local function destroyFlyMover(r: BasePart?)
+-- Destroy every mover/attachment we own (idempotent). Iterating all children
+-- matters: a previous double-enable could leave several same-named movers, and
+-- a single FindFirstChild would strand the rest forever.
+local function destroyOwnedNamed(r: Instance?, names: { string })
 	if not r then return end
-	local mover = r:FindFirstChild(FLY_MOVER_NAME)
-	if mover then mover:Destroy() end
-	local att = r:FindFirstChild(FLY_ATTACH_NAME)
-	if att then att:Destroy() end
+	local ok, descendants = pcall(function() return r:GetDescendants() end)
+	if not ok then return end
+	for _, child in descendants do
+		for _, name in names do
+			if child.Name == name then
+				pcall(function() child:Destroy() end)
+				break
+			end
+		end
+	end
+end
+
+local function destroyFlyMover(r: Instance?)
+	destroyOwnedNamed(r, { FLY_MOVER_NAME, FLY_ATTACH_NAME })
+end
+
+local function destroyFloatMover(r: Instance?)
+	destroyOwnedNamed(r, { FLOAT_MOVER_NAME })
 end
 
 local function makeFlyMover(r: BasePart): (any, Attachment?)
+	-- Never stack a second mover on the same root.
+	destroyFlyMover(r)
 	local ok, mover, attachment = pcall(function(): (LinearVelocity, Attachment)
 		local att = Instance.new("Attachment")
 		att.Name = FLY_ATTACH_NAME
@@ -124,6 +146,9 @@ ModMenu.Features.Movement.fly = function(enabled: boolean)
 		return
 	end
 
+	-- Clear anything a previous enable (or a crashed run) left on this root
+	-- before constructing exactly one mover.
+	destroyFlyMover(root())
 	local mover: any = nil
 	local attachment: Attachment? = nil
 	local r0 = root()
@@ -139,11 +164,15 @@ ModMenu.Features.Movement.fly = function(enabled: boolean)
 		-- The old character (with its mover + attachment) is destroyed on
 		-- respawn, so recreate them on the new root. Re-parenting a destroyed
 		-- instance errors every frame and kills Fly until it is toggled off/on.
-		if not mover or mover.Parent == nil then
+		-- A LinearVelocity whose Attachment0 died moves nothing, so validate
+		-- the attachment too instead of trusting Parent alone.
+		local attachmentValid = true
+		if mover and mover:IsA("LinearVelocity") then
+			attachmentValid = attachment ~= nil and attachment.Parent == r2
+		end
+		if not mover or mover.Parent == nil or mover.Parent ~= r2 or not attachmentValid then
 			destroyFlyMover(r2)
 			mover, attachment = makeFlyMover(r2)
-		elseif mover.Parent ~= r2 then
-			mover.Parent = r2
 		end
 		local cam = S.Workspace.CurrentCamera
 		if not cam or not mover then return end
@@ -205,9 +234,7 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 	local id = "movement.float"
 	ModMenu.State.clearConnections(id)
 	if not enabled then
-		local r = root()
-		local bp = r and r:FindFirstChild("ModMenuFloat")
-		if bp then bp:Destroy() end
+		destroyFloatMover(root())
 		local h = hum()
 		if h then
 			h:ChangeState(Enum.HumanoidStateType.GettingUp)
@@ -215,14 +242,17 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 		return
 	end
 	local function makeFloatMover(r: BasePart): BodyPosition
+		-- Idempotent: remove every same-named mover on this root first.
+		destroyFloatMover(r)
 		local bp = Instance.new("BodyPosition")
-		bp.Name = "ModMenuFloat"
+		bp.Name = FLOAT_MOVER_NAME
 		bp.MaxForce = Vector3.new(0, 1e5, 0)
 		bp.Position = r.Position
 		bp.Parent = r
 		return bp
 	end
 
+	destroyFloatMover(root())
 	local bodyPosition: BodyPosition? = nil
 	local r0 = root()
 	if r0 then bodyPosition = makeFloatMover(r0) end
@@ -232,10 +262,8 @@ ModMenu.Features.Movement.float = function(enabled: boolean)
 		if not r2 then return end
 		-- The BodyPosition is destroyed with the old character on respawn;
 		-- recreate it on the new root rather than re-parenting a dead instance.
-		if not bodyPosition or not bodyPosition.Parent then
+		if not bodyPosition or not bodyPosition.Parent or bodyPosition.Parent ~= r2 then
 			bodyPosition = makeFloatMover(r2)
-		elseif bodyPosition.Parent ~= r2 then
-			bodyPosition.Parent = r2
 		end
 		bodyPosition.Position = Vector3.new(r2.Position.X, bodyPosition.Position.Y, r2.Position.Z)
 	end)
@@ -326,10 +354,13 @@ local function setSliderValue(id: string, value: number)
 end
 
 ModMenu.Features.Movement.resetMovement = function()
-	local walk = ModMenu.State.originalWalkSpeed or 16
-	local jump = ModMenu.State.originalJumpPower or 50
-	local hip = ModMenu.State.originalHipHeight or 0
 	local h = hum()
+	-- With no snapshot, the current value IS the game's original: never force
+	-- hard-coded defaults onto a game that uses different base stats.
+	local walk = ModMenu.State.originalWalkSpeed or (h and h.WalkSpeed) or 16
+	local jump = ModMenu.State.originalJumpPower or (h and h.JumpPower) or 50
+	local hip = ModMenu.State.originalHipHeight or (h and h.HipHeight) or 0
+	local gravity = ModMenu.State.originalGravity or Workspace.Gravity
 	if h then
 		h.WalkSpeed = walk
 		h.JumpPower = jump
@@ -343,12 +374,51 @@ ModMenu.Features.Movement.resetMovement = function()
 	ModMenu.State.touched["player.jumppower"] = nil
 	ModMenu.State.touched["player.gravity"] = nil
 	ModMenu.State.touched["character.hipHeight"] = nil
-	ModMenu.Features.Movement.setGravity(196.2)
+	Workspace.Gravity = gravity
+	-- The snapshots were just consumed; the next change records the restored
+	-- (real game) values again instead of the menu-modified ones.
+	ModMenu.State.originalWalkSpeed = nil
+	ModMenu.State.originalJumpPower = nil
+	ModMenu.State.originalUseJumpPower = nil
+	ModMenu.State.originalHipHeight = nil
+	ModMenu.State.originalGravity = nil
 	-- Keep the sliders showing the values we just restored.
 	setSliderValue("player.walkspeed", walk)
 	setSliderValue("player.jumppower", jump)
 	setSliderValue("character.hipHeight", hip)
-	setSliderValue("player.gravity", 196.2)
+	setSliderValue("player.gravity", gravity)
+end
+
+-- Re-execution restoration: compat.luau calls this BEFORE State is replaced.
+-- Slider values are not toggles, so the toggle-off loop alone cannot undo them.
+ModMenu.Features.Movement.restoreOriginals = function()
+	local h = hum()
+	if h then
+		pcall(function()
+			if ModMenu.State.originalWalkSpeed ~= nil then
+				h.WalkSpeed = ModMenu.State.originalWalkSpeed
+			end
+			if ModMenu.State.originalJumpPower ~= nil then
+				if ModMenu.State.originalUseJumpPower ~= nil then
+					h.UseJumpPower = ModMenu.State.originalUseJumpPower
+				end
+				h.JumpPower = ModMenu.State.originalJumpPower
+			end
+			if ModMenu.State.originalHipHeight ~= nil then
+				h.HipHeight = ModMenu.State.originalHipHeight
+			end
+		end)
+	end
+	if ModMenu.State.originalGravity ~= nil then
+		pcall(function()
+			Workspace.Gravity = ModMenu.State.originalGravity
+		end)
+	end
+	ModMenu.State.originalWalkSpeed = nil
+	ModMenu.State.originalJumpPower = nil
+	ModMenu.State.originalUseJumpPower = nil
+	ModMenu.State.originalHipHeight = nil
+	ModMenu.State.originalGravity = nil
 end
 
 -- Re-apply the movement-stat sliders the user actually changed after a respawn.

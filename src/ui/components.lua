@@ -28,8 +28,9 @@ local function button(parent: Instance, text: string, callback: (() -> ())?): Te
 end
 
 -- Switch-style toggle: rounded track + animated knob that slides and tints
--- the track to the accent colour when on. All state changes funnel through
--- refresh() so the saved-config syncers stay visually in sync.
+-- the track to the accent colour when on. State and feature dispatch live in
+-- ModMenu.Actions; this widget only renders and forwards clicks, so duplicate
+-- controls (Home + Visual "Fullbright") stay in sync.
 local function toggle(parent: Instance, id: string, label: string, initial: boolean?, apply: ((boolean) -> ())?): Frame
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, -8, 0, 30)
@@ -47,8 +48,9 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	lbl.Parent = row
 	Theme.textStroke(lbl, 0.65)
 
-	local savedToggle = ModMenu.State.toggles[id]
-	local state = if savedToggle ~= nil then savedToggle else (initial or false)
+	-- Reads saved config, falls back to `initial`, and registers the feature
+	-- callback without running it (init.luau re-applies saved ON toggles once).
+	local state = ModMenu.Actions.registerToggle(id, apply, initial)
 
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(0, 44, 0, 24)
@@ -86,17 +88,13 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	end
 	refresh()
 
-	-- Keep every toggle registered under the same id (e.g. the Home and Visual
-	-- "Fullbright" switches) visually in sync.
-	ModMenu.UI.toggleSync[id] = ModMenu.UI.toggleSync[id] or {}
-	local syncers = ModMenu.UI.toggleSync[id]
-	local selfSyncer = function(newState: boolean)
+	-- Actions fans every change out to each widget registered for this id.
+	ModMenu.Actions.addToggleSync(id, function(newState: boolean)
 		if newState ~= state then
 			state = newState
 			refresh()
 		end
-	end
-	table.insert(syncers, selfSyncer)
+	end)
 
 	-- Hover tint only while off; refresh() owns the colour when on.
 	btn.MouseEnter:Connect(function()
@@ -111,44 +109,8 @@ local function toggle(parent: Instance, id: string, label: string, initial: bool
 	end)
 
 	btn.Activated:Connect(function()
-		state = not state
-		ModMenu.State.toggles[id] = state
-		refresh()
-		for _, sync in syncers do
-			sync(state)
-		end
-		if apply then
-			pcall(apply, state)
-		end
-		pcall(ModMenu.Config.save)
+		ModMenu.Actions.setToggle(id, not ModMenu.Actions.getToggle(id))
 	end)
-
-	ModMenu.State.toggles[id] = state
-	-- Do NOT run the feature at construction. init.luau builds every widget on
-	-- every tab during load, so calling apply() here fired every default/saved
-	-- value before the menu was even opened (gravity, FOV, clock time, camera
-	-- target, Dex "closed", ...). Register the callback instead; init.luau
-	-- re-applies only the toggles the user actually saved as ON.
-	if apply then
-		local list = ModMenu.UI.toggleApply[id]
-		if not list then
-			list = {}
-			ModMenu.UI.toggleApply[id] = list
-		end
-		-- The same id can appear on two panels (Home + Visual "Fullbright").
-		-- Registering the identical callback twice would apply the feature
-		-- twice on every reset/restore, so keep only one copy of it.
-		local already = false
-		for _, existing in list do
-			if existing == apply then
-				already = true
-				break
-			end
-		end
-		if not already then
-			table.insert(list, apply)
-		end
-	end
 
 	return row
 end
@@ -215,8 +177,7 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 	Theme.stroke(thumb, ModMenu.Theme.accent(), 1.5)
 	thumb.Parent = bar
 
-	local savedNumber = ModMenu.State.numbers[id]
-	local value = if savedNumber ~= nil then savedNumber else (initial or min)
+	local value = ModMenu.Actions.registerNumber(id, apply, min, max, initial)
 	local dragInput: InputObject? = nil
 	local dragging = false
 	local range = max - min
@@ -226,9 +187,9 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 		return string.format("%g", v)
 	end
 
+	-- Render-only: Actions owns State.numbers/touched and calls feature code.
 	local function render(v: number)
 		value = math.clamp(v, min, max)
-		ModMenu.State.numbers[id] = value
 		local pct = if range > 0 then (value - min) / range else 0
 		fill.Size = UDim2.new(pct, 0, 1, 0)
 		fill.BackgroundColor3 = ModMenu.Theme.accent()
@@ -238,10 +199,12 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 	end
 
 	local function setValue(v: number)
-		render(v)
-		ModMenu.State.touched[id] = true
-		if apply then pcall(apply, value) end
+		ModMenu.Actions.setNumber(id, v, { save = false })
 	end
+
+	ModMenu.Actions.addNumberSync(id, function(v: number)
+		render(v)
+	end)
 
 	local function updateFromPointer(x: number)
 		local width = track.AbsoluteSize.X
@@ -288,14 +251,12 @@ local function slider(parent: Instance, id: string, label: string, min: number, 
 
 	-- Show the stored/default value without running the feature on load.
 	render(value)
-	-- Register the callback so init.luau can re-apply sliders the user has
-	-- previously touched (respawn / restore), without firing on load otherwise.
-	if apply then
-		ModMenu.UI.numberApply[id] = ModMenu.UI.numberApply[id] or {}
-		table.insert(ModMenu.UI.numberApply[id], apply)
-	end
+	-- Number calls the user makes later are re-applied by Actions.applySavedNumbers
+	-- (respawn / restore); untouched defaults are never forced on the game.
 	-- Let callers update the UI value without marking it "touched" or firing apply.
+	-- State is updated too so the next save does not resurrect the old value.
 	ModMenu.UI.sliderSet[id] = function(v: number)
+		ModMenu.State.numbers[id] = v
 		render(v)
 	end
 	return row
@@ -363,8 +324,7 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 	btn.Parent = row
 	Theme.hover(btn)
 
-	local savedString = ModMenu.State.strings[id]
-	local selected = if savedString ~= nil then savedString else (initial or items[1] or "")
+	local selected = ModMenu.Actions.registerString(id, apply, items, initial)
 	btn.Text = selected
 	local open = false
 	local list = Instance.new("ScrollingFrame")
@@ -411,6 +371,7 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 
 	local function buildItems(newItems: { string })
 		items = newItems
+		ModMenu.Actions.updateChoices(id, items)
 		for _, child in list:GetChildren() do
 			if child:IsA("TextButton") then
 				child:Destroy()
@@ -438,17 +399,26 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 				Theme.tween(b, nil, { BackgroundColor3 = Theme.surface })
 			end)
 			b.Activated:Connect(function()
-				selected = item
-				btn.Text = selected
 				setOpen(false)
-				ModMenu.State.strings[id] = selected
-				if apply then pcall(apply, selected) end
-				pcall(ModMenu.Config.save)
+				ModMenu.Actions.setString(id, item)
 			end)
 		end
 		if open then placeList() end
 	end
 	buildItems(items)
+
+	-- Actions fans selection changes out to this widget (and any other control
+	-- registered under the same id) without re-running the feature twice.
+	ModMenu.Actions.addStringSync(id, function(value: string)
+		selected = value
+		btn.Text = value
+		for _, child in list:GetChildren() do
+			if child:IsA("TextButton") then
+				child.TextColor3 = if child.Text == value then ModMenu.Theme.accent() else Theme.text
+			end
+		end
+	end)
+
 	-- Let callers repopulate the options (e.g. as players join/leave).
 	ModMenu.UI.dropdowns[id] = { refresh = buildItems }
 	-- Let callers update the shown selection without firing apply (config wipe).
@@ -465,18 +435,15 @@ local function dropdown(parent: Instance, id: string, label: string, items: { st
 	end)
 	table.insert(ModMenu.UI.dropdownLists, function() setOpen(false) end)
 
-	ModMenu.State.strings[id] = selected
 	-- Do not run apply() at construction: a dropdown's default item was switching
 	-- the camera to the first player and firing a player-info notification on load.
 	return row
 end
 
 ModMenu.UI = ModMenu.UI or {}
--- Reset per-run registries. Do NOT `or`-keep these: on a re-execute the old
--- closures would otherwise linger and fire against destroyed widgets/features.
-ModMenu.UI.toggleSync = {}
-ModMenu.UI.toggleApply = {}
-ModMenu.UI.numberApply = {}
+-- Toggle/number registries are owned by ModMenu.Actions and mirrored onto UI.*
+-- at Actions load; they are deliberately not reset here or the mirror would be
+-- overwritten with a fresh table.
 ModMenu.UI.dropdowns = {}
 ModMenu.UI.dropdownLists = {}
 -- Live widget setters, so callers can push values back into the UI (e.g. Reset

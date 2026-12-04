@@ -401,10 +401,28 @@ local function pgsEnabled()
     return true
 end
 
+-- Every Reviz ScreenGui carries this attribute. The unload hook destroys only
+-- tagged GUIs, so a game's own "RevizAdmin"-named (or similarly generic) GUI is
+-- never touched by a name collision.
+local function newOwnedScreenGui()
+    local gui = Instance.new("ScreenGui")
+    pcall(function()
+        gui:SetAttribute("RevizOwned", true)
+    end)
+    return gui
+end
+
 local function destroyGui(name)
     for _, parent in ipairs(guiParents()) do
         local ok, gui = pcall(function() return parent:FindFirstChild(name) end)
-        if ok and gui then gui:Destroy() end
+        local owned = false
+        if ok and gui then
+            pcall(function()
+                owned = gui:GetAttribute("RevizOwned") == true
+                    or gui:GetAttribute("ModMenuRevizOwned") == true
+            end)
+        end
+        if ok and gui and owned then gui:Destroy() end
     end
 end
 
@@ -651,7 +669,7 @@ end)
 end)
  
  
-local ScreenGui = Instance.new("ScreenGui")
+local ScreenGui = newOwnedScreenGui()
 local Frame = Instance.new("Frame")
 local CMDBAR = Instance.new("TextBox")
 ScreenGui.Name = "RevizAdmin"
@@ -679,7 +697,7 @@ CMDBAR.TextSize = 14
 CMDBAR.TextWrapped = true
 CMDBAR.Text = "Press ; to type, Enter to execute"
  
-local CMDS = Instance.new("ScreenGui")
+local CMDS = newOwnedScreenGui()
 local CMDSFRAME = Instance.new("Frame")
 local ScrollingFrame = Instance.new("ScrollingFrame")
 local TextLabel = Instance.new("TextLabel")
@@ -2669,7 +2687,7 @@ else
     })
 end
  
-local intro = Instance.new("ScreenGui")
+local intro = newOwnedScreenGui()
 local Frame = Instance.new("Frame")
 local ImageLabel = Instance.new("ImageLabel")
 intro.Name = "RevizAdminIntro"

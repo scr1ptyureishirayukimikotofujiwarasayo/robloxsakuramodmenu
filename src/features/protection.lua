@@ -292,6 +292,7 @@ ModMenu.Features.Protection.playerGuard = function(enabled: boolean)
 	local nextScan = 0
 	local cooldownUntil = 0
 	local lastGrounded: Vector3? = nil
+	local lastRoot: BasePart? = nil
 
 	-- Any input counts as presence, including clicks on the menu itself
 	-- (gameProcessed is deliberately ignored here).
@@ -304,6 +305,16 @@ ModMenu.Features.Protection.playerGuard = function(enabled: boolean)
 	local conn = RunService.Heartbeat:Connect(function()
 		local r = root()
 		local h = hum()
+		-- Respawn / character replacement invalidates both the "last grounded"
+		-- position (old map spot, possibly far away) and the shared cooldown.
+		-- Reset them before any watchdog math so a new character is never
+		-- teleported back toward the old one's location.
+		if r ~= lastRoot then
+			lastRoot = r
+			lastGrounded = nil
+			cooldownUntil = 0
+			nextScan = 0
+		end
 		if r and h and h.FloorMaterial ~= Enum.Material.Air then
 			lastGrounded = r.Position -- last spot with solid ground underfoot
 		end

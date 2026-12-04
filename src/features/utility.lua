@@ -18,19 +18,46 @@ end
 
 -- Click TP / Delete / tool grabber connections handled via movement clickTeleport id and utility ids.
 
+local function isTerrain(part: Instance?): boolean
+	if not part then
+		return false
+	end
+	local ok, terrain = pcall(function()
+		return part:IsA("Terrain")
+	end)
+	return ok and terrain == true
+end
+
+-- Restore one hidden part. The original parent may itself have been destroyed
+-- (or had its parent locked) while the part was hidden; fall back to Workspace
+-- instead of throwing and losing the part for the rest of the session.
+local function restoreHiddenPart(part: Instance, record: any)
+	if not part or part.Parent ~= nil then
+		return
+	end
+	local originalParent = if type(record) == "table" then record.parent else record
+	if typeof(originalParent) == "Instance" then
+		local ok = pcall(function()
+			part.Parent = originalParent
+		end)
+		if ok and part.Parent ~= nil then
+			return
+		end
+	end
+	pcall(function()
+		part.Parent = S.Workspace
+	end)
+end
+
 ModMenu.Features.Utility.clickDelete = function(enabled: boolean)
 	local id = "utility.clickDelete"
 	ModMenu.State.clearConnections(id)
+	ModMenu.State.hiddenParts = ModMenu.State.hiddenParts or {}
 	if not enabled then
-		-- restore hidden parts to their original parent
-		for part, originalParent in ModMenu.State.hiddenParts do
-			if part and part.Parent == nil then
-				if typeof(originalParent) == "Instance" then
-					part.Parent = originalParent
-				else
-					part.Parent = S.Workspace
-				end
-			end
+		-- Restore every part individually: one stale/destroyed parent must not
+		-- abort the rest of the loop.
+		for part, record in ModMenu.State.hiddenParts do
+			restoreHiddenPart(part, record)
 		end
 		table.clear(ModMenu.State.hiddenParts)
 		return
@@ -46,9 +73,14 @@ ModMenu.Features.Utility.clickDelete = function(enabled: boolean)
 		local target = mouse.Target
 		-- Never delete parts of a character rig (ours or another player's):
 		-- hiding a player's limb client-side is not what "click delete" means.
-		if target and target:IsA("BasePart") and not isCharacterPart(target) then
-			ModMenu.State.hiddenParts[target] = target.Parent
-			target.Parent = nil
+		-- Terrain cannot be unparented and has no per-part restore.
+		if target and target:IsA("BasePart") and not isTerrain(target) and not isCharacterPart(target) then
+			if target.Parent ~= nil and ModMenu.State.hiddenParts[target] == nil then
+				ModMenu.State.hiddenParts[target] = { parent = target.Parent }
+				pcall(function()
+					target.Parent = nil
+				end)
+			end
 		end
 	end)
 	table.insert(ModMenu.State.getConnections(id), conn)
@@ -86,46 +118,98 @@ ModMenu.Features.Utility.toolGrabber = function(enabled: boolean)
 	table.insert(ModMenu.State.getConnections(id), conn)
 end
 
+local WORKSPACE_VISIBILITY_ID = "utility.workspaceVisibility"
+
+local function workspaceVisibilityDefault(): number
+	local entry = ModMenu.Actions and ModMenu.Actions.registry and ModMenu.Actions.registry[WORKSPACE_VISIBILITY_ID]
+	if entry and type(entry.initial) == "number" then
+		return entry.initial
+	end
+	return 1
+end
+
+-- Push the restored value into canonical state and the slider widget without
+-- marking it touched or firing the feature again.
+local function syncWorkspaceVisibility(value: number)
+	ModMenu.State.numbers[WORKSPACE_VISIBILITY_ID] = value
+	ModMenu.State.touched[WORKSPACE_VISIBILITY_ID] = nil
+	local setter = ModMenu.UI and ModMenu.UI.sliderSet and ModMenu.UI.sliderSet[WORKSPACE_VISIBILITY_ID]
+	if setter then
+		pcall(setter, value)
+	end
+end
+
 ModMenu.Features.Utility.workspaceVisibility = function(value: number)
 	value = math.clamp(value, 0, 1)
+	ModMenu.State.workspaceVisibilityOriginal = ModMenu.State.workspaceVisibilityOriginal or {}
 	if next(ModMenu.State.workspaceVisibilityOriginal) == nil then
 		for _, part in S.Workspace:GetDescendants() do
-			if part:IsA("BasePart") and not isCharacterPart(part) then
-				ModMenu.State.workspaceVisibilityOriginal[part] = part.Transparency
+			local ok, isPart = pcall(function()
+				return part:IsA("BasePart") and not isTerrain(part) and not isCharacterPart(part)
+			end)
+			if ok and isPart then
+				local okRead, transparency = pcall(function()
+					return part.Transparency
+				end)
+				if okRead and type(transparency) == "number" then
+					ModMenu.State.workspaceVisibilityOriginal[part] = transparency
+				end
 			end
 		end
 	end
 	for part, original in ModMenu.State.workspaceVisibilityOriginal do
-		if part and part.Parent then
-			part.Transparency = original + (1 - original) * (1 - value)
-		end
+		pcall(function()
+			if part.Parent then
+				part.Transparency = original + (1 - original) * (1 - value)
+			end
+		end)
 	end
 end
 
 ModMenu.Features.Utility.restoreWorkspaceVisibility = function()
+	ModMenu.State.workspaceVisibilityOriginal = ModMenu.State.workspaceVisibilityOriginal or {}
 	for part, original in ModMenu.State.workspaceVisibilityOriginal do
-		if part and part.Parent then
-			part.Transparency = original
-		end
+		pcall(function()
+			if part.Parent then
+				part.Transparency = original
+			end
+		end)
 	end
 	table.clear(ModMenu.State.workspaceVisibilityOriginal)
+	-- Restoring is a state transition, not just a visual one: reset the slider
+	-- value, clear the touched flag and update the widget so a respawn/wipe
+	-- cannot re-apply the faded value.
+	syncWorkspaceVisibility(workspaceVisibilityDefault())
 end
 
 ModMenu.Features.Utility.lockWorkspace = function(enabled: boolean)
+	ModMenu.State.lockedPartsOriginal = ModMenu.State.lockedPartsOriginal or {}
 	if enabled then
 		if next(ModMenu.State.lockedPartsOriginal) == nil then
 			for _, part in S.Workspace:GetDescendants() do
-				if part:IsA("BasePart") and not isCharacterPart(part) then
-					ModMenu.State.lockedPartsOriginal[part] = part.Anchored
-					part.Anchored = true
+				local ok, isPart = pcall(function()
+					return part:IsA("BasePart") and not isTerrain(part) and not isCharacterPart(part)
+				end)
+				if ok and isPart then
+					local okRead, anchored = pcall(function()
+						return part.Anchored
+					end)
+					pcall(function()
+						part.Anchored = true
+					end)
+					if okRead then
+						ModMenu.State.lockedPartsOriginal[part] = anchored
+					end
 				end
 			end
 		end
 	else
 		for part, original in ModMenu.State.lockedPartsOriginal do
-			if part and part.Parent then
-				part.Anchored = original
-			end
+			pcall(function()
+				if part.Parent then
+					part.Anchored = original
+				end
+			end)
 		end
 		table.clear(ModMenu.State.lockedPartsOriginal)
 	end
